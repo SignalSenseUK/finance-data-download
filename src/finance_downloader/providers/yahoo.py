@@ -78,11 +78,11 @@ class YahooFinanceProvider(BaseProvider):
             "Low": "low",
             "Close": "close",
             "Volume": "volume",
-            "Adj Close": "adj_close",
+            "Adj Close": "adjusted_close",
         })
 
         # Keep only standard columns
-        cols = ["open", "high", "low", "close", "volume", "adj_close"]
+        cols = ["open", "high", "low", "close", "volume", "adjusted_close"]
         available = [c for c in cols if c in df.columns]
         df = df[available]
 

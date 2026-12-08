@@ -8,10 +8,12 @@ from datetime import date, datetime
 import pandas as pd
 import requests
 from loguru import logger
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from finance_downloader.core.base_provider import BaseProvider
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import DataType, DownloadJob, ErrorCode, ProviderConfig
+from finance_downloader.utils import http
+from finance_downloader.utils.http import provider_retry, redact
 from finance_downloader.utils.rate_limiter import RateLimiter
 
 BASE_URL = "https://finnhub.io/api/v1"
@@ -33,26 +35,41 @@ class FinnhubProvider(BaseProvider):
         if config is None:
             config = ProviderConfig(api_key_env="FINNHUB_API_KEY")
         super().__init__(config)
+        self._session = requests.Session()
         self._limiter = RateLimiter(
             calls_per_minute=config.rate_limit_per_minute or 60
         )
 
-    def _get(self, endpoint: str, params: dict | None = None) -> dict:
+    @provider_retry
+    def _get(
+        self,
+        endpoint: str,
+        params: dict | None = None,
+        *,
+        not_found: ErrorCode = ErrorCode.SYMBOL_UNKNOWN,
+    ) -> dict:
         self._limiter.acquire()
-        params = params or {}
-        params["token"] = self.api_key
+        req_params = dict(params) if params else {}
+        req_params["token"] = self.api_key
 
         url = f"{BASE_URL}/{endpoint}"
-        resp = requests.get(url, params=params, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+        resp = http.get(
+            self._session,
+            url,
+            params=req_params,
+            timeout=30,
+            not_found=not_found,
+        )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                redact(f"Invalid JSON response from Finnhub for {endpoint}: {exc}"),
+                status=resp.status_code,
+                retryable=False,
+            ) from None
 
-    @retry(
-        retry=retry_if_exception_type(Exception),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, max=10),
-        reraise=True,
-    )
     def download(
         self, job: DownloadJob, start_override: date | None = None
     ) -> pd.DataFrame:

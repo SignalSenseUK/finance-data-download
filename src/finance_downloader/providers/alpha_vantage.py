@@ -6,11 +6,12 @@ from datetime import date, timedelta
 
 import pandas as pd
 import requests
-from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from finance_downloader.core.base_provider import BaseProvider
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import DataType, DownloadJob, ErrorCode, ProviderConfig
+from finance_downloader.utils import http
+from finance_downloader.utils.http import provider_retry, redact
 from finance_downloader.utils.rate_limiter import RateLimiter
 
 BASE_URL = "https://www.alphavantage.co/query"
@@ -33,27 +34,61 @@ class AlphaVantageProvider(BaseProvider):
         if config is None:
             config = ProviderConfig(api_key_env="ALPHAVANTAGE_API_KEY")
         super().__init__(config)
+        self._session = requests.Session()
         # Free tier: 25 calls/day ≈ conservative 5/min
         self._limiter = RateLimiter(
             calls_per_minute=config.rate_limit_per_minute or 5
         )
 
+    @provider_retry
     def _get(self, params: dict) -> dict:
         self._limiter.acquire()
-        params["apikey"] = self.api_key
-        resp = requests.get(BASE_URL, params=params, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
+        req_params = dict(params)
+        req_params["apikey"] = self.api_key
+        resp = http.get(self._session, BASE_URL, params=req_params, timeout=30)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                redact(f"Invalid JSON response from Alpha Vantage: {exc}"),
+                status=resp.status_code,
+                retryable=False,
+            ) from None
 
-        # Alpha Vantage returns error messages as JSON
+        if not isinstance(data, dict):
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                "Unexpected non-object JSON response from Alpha Vantage",
+                status=resp.status_code,
+                retryable=False,
+            )
+
+        # Alpha Vantage reports quota limits as HTTP 200 with Note or Information
+        if "Note" in data or "Information" in data:
+            msg = data.get("Note") or data.get("Information")
+            raise ProviderError(
+                ErrorCode.RATE_LIMITED,
+                redact(f"Alpha Vantage rate limit: {msg}"),
+                status=resp.status_code,
+                retryable=True,
+            )
         if "Error Message" in data:
-            raise ValueError(f"Alpha Vantage error: {data['Error Message']}")
-        if "Note" in data:
-            logger.warning(f"Alpha Vantage rate limit note: {data['Note']}")
+            err_msg = str(data["Error Message"])
+            code = (
+                ErrorCode.SYMBOL_UNKNOWN
+                if "invalid api call" in err_msg.lower()
+                else ErrorCode.PROVIDER_HTTP
+            )
+            raise ProviderError(
+                code,
+                redact(f"Alpha Vantage error: {err_msg}"),
+                status=resp.status_code,
+                retryable=False,
+            )
 
         return data
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, max=30))
     def download(self, job: DownloadJob, start_override: date | None = None) -> pd.DataFrame:
         symbol = job.symbols[0]
 
@@ -105,7 +140,7 @@ class AlphaVantageProvider(BaseProvider):
             elif "close" in lower and "adjusted" not in lower:
                 rename[col] = "close"
             elif "adjusted" in lower:
-                rename[col] = "adj_close"
+                rename[col] = "adjusted_close"
             elif "volume" in lower:
                 rename[col] = "volume"
         df = df.rename(columns=rename)
@@ -114,7 +149,7 @@ class AlphaVantageProvider(BaseProvider):
         for col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        cols = ["open", "high", "low", "close", "volume", "adj_close"]
+        cols = ["open", "high", "low", "close", "volume", "adjusted_close"]
         available = [c for c in cols if c in df.columns]
         df = df[available]
 

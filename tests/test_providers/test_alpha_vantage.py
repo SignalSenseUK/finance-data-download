@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
+from loguru import logger
 
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
-from finance_downloader.providers.alpha_vantage import AlphaVantageProvider
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import (
+    AppConfig,
+    DataType,
+    DownloadJob,
+    ErrorCode,
+    ProviderConfig,
+)
+from finance_downloader.core.registry import ProviderRegistry
+from finance_downloader.providers.alpha_vantage import BASE_URL, AlphaVantageProvider
+from finance_downloader.runner import DownloadRunner
+from finance_downloader.utils.logging import setup_logging
 
 
 @pytest.fixture
@@ -63,6 +75,9 @@ def test_download_eod(mock_get, alpha_vantage):
     assert not df.empty
     assert "open" in df.columns
     assert "close" in df.columns
+    assert "adjusted_close" in df.columns
+    assert "adj_close" not in df.columns
+    assert list(df["adjusted_close"]) == [153.5, 156.5]
     assert df.index.name == "date"
 
 
@@ -128,3 +143,79 @@ def test_eod_outputsize_follows_start_distance(mock_get, alpha_vantage, days_bac
     start = None if days_back is None else date.today() - timedelta(days=days_back)
     alpha_vantage.download(job, start_override=start)
     assert mock_get.call_args.args[0]["outputsize"] == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"Note": "Thank you for using Alpha Vantage! Our standard API rate limit is 25/day."},
+        {"Information": "We have detected your API key and standard rate limit reached."},
+    ],
+)
+def test_alpha_vantage_quota_note_or_information_is_rate_limited(monkeypatch, payload):
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "av_secret_quota_999")
+    provider = AlphaVantageProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 200
+    resp.url = f"{BASE_URL}?apikey=av_secret_quota_999"
+    resp.headers = {}
+    resp.json.return_value = payload
+    provider._session.get.return_value = resp
+    provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
+    provider._get.retry.sleep = lambda _: None  # type: ignore[attr-defined]
+
+    job = DownloadJob(
+        name="test", provider="alpha_vantage", data_type=DataType.EOD_PRICES, symbols=["AAPL"]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+
+    assert exc_info.value.code == ErrorCode.RATE_LIMITED
+    assert exc_info.value.retryable is True
+    assert provider._session.get.call_count == 3
+
+
+def test_alpha_vantage_failure_redacts_apikey_in_result_and_logs(monkeypatch, tmp_path):
+    secret = "AV_SECRET_TOKEN_777666"
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", secret)
+    setup_logging("INFO")
+    captured: list[str] = []
+    sink_id = logger.add(lambda msg: captured.append(str(msg)), level="INFO")
+
+    reg = ProviderRegistry()
+    reg.register(AlphaVantageProvider)
+    provider = reg.get_provider(
+        "alpha_vantage", ProviderConfig(api_key_env="ALPHAVANTAGE_API_KEY")
+    )
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 403
+    resp.url = f"{BASE_URL}?function=TIME_SERIES_DAILY_ADJUSTED&apikey={secret}"
+    resp.headers = {}
+    provider._session.get.return_value = resp
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "data"),
+        providers={"alpha_vantage": ProviderConfig(api_key_env="ALPHAVANTAGE_API_KEY")},
+        jobs=[
+            DownloadJob(
+                name="av_job",
+                provider="alpha_vantage",
+                data_type=DataType.EOD_PRICES,
+                symbols=["AAPL"],
+            )
+        ],
+    )
+    try:
+        runner = DownloadRunner(cfg, reg)
+        results = runner.run_all_jobs()
+    finally:
+        logger.remove(sink_id)
+
+    res = results[0].results[0]
+    assert not res.success
+    assert res.error_code == ErrorCode.PROVIDER_AUTH
+    assert provider._session.get.call_count == 1
+    assert secret not in (res.error or "")
+    assert all(secret not in line for line in captured)

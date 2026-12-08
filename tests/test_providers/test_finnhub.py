@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
+from loguru import logger
 
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
-from finance_downloader.providers.finnhub import FinnhubProvider
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import (
+    AppConfig,
+    DataType,
+    DownloadJob,
+    ErrorCode,
+    ProviderConfig,
+)
+from finance_downloader.core.registry import ProviderRegistry
+from finance_downloader.providers.finnhub import BASE_URL, FinnhubProvider
+from finance_downloader.runner import DownloadRunner
+from finance_downloader.utils.logging import setup_logging
 
 
 @pytest.fixture
@@ -114,3 +126,69 @@ def test_unsupported_data_type(finnhub):
 
     with pytest.raises(ValueError, match="Unsupported data type"):
         finnhub.download(job)
+
+
+def test_finnhub_403_not_retried_and_token_redacted(monkeypatch, tmp_path):
+    secret = "FINNHUB_SECRET_TOKEN_555444"
+    monkeypatch.setenv("FINNHUB_API_KEY", secret)
+    setup_logging("INFO")
+    captured: list[str] = []
+    sink_id = logger.add(lambda msg: captured.append(str(msg)), level="INFO")
+
+    reg = ProviderRegistry()
+    reg.register(FinnhubProvider)
+    provider = reg.get_provider("finnhub", ProviderConfig(api_key_env="FINNHUB_API_KEY"))
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 403
+    resp.url = f"{BASE_URL}/stock/candle?symbol=AAPL&token={secret}"
+    resp.headers = {}
+    provider._session.get.return_value = resp
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "data"),
+        providers={"finnhub": ProviderConfig(api_key_env="FINNHUB_API_KEY")},
+        jobs=[
+            DownloadJob(
+                name="fh_job",
+                provider="finnhub",
+                data_type=DataType.EOD_PRICES,
+                symbols=["AAPL"],
+            )
+        ],
+    )
+    try:
+        runner = DownloadRunner(cfg, reg)
+        results = runner.run_all_jobs()
+    finally:
+        logger.remove(sink_id)
+
+    res = results[0].results[0]
+    assert not res.success
+    assert res.error_code == ErrorCode.PROVIDER_AUTH
+    assert provider._session.get.call_count == 1
+    assert secret not in (res.error or "")
+    assert all(secret not in line for line in captured)
+
+
+def test_finnhub_503_retried_three_times(monkeypatch):
+    monkeypatch.setenv("FINNHUB_API_KEY", "finnhub_retry_secret_123")
+    provider = FinnhubProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 503
+    resp.url = f"{BASE_URL}/stock/candle"
+    resp.headers = {}
+    provider._session.get.return_value = resp
+    provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
+    provider._get.retry.sleep = lambda _: None  # type: ignore[attr-defined]
+
+    job = DownloadJob(
+        name="test", provider="finnhub", data_type=DataType.EOD_PRICES, symbols=["AAPL"]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+
+    assert exc_info.value.code == ErrorCode.PROVIDER_HTTP
+    assert exc_info.value.retryable is True
+    assert provider._session.get.call_count == 3

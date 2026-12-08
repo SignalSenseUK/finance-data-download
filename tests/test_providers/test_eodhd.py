@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
+from loguru import logger
 
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
-from finance_downloader.providers.eodhd import EodhdProvider
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import (
+    AppConfig,
+    DataType,
+    DownloadJob,
+    ErrorCode,
+    ProviderConfig,
+)
+from finance_downloader.core.registry import ProviderRegistry
+from finance_downloader.providers.eodhd import BASE_URL, EodhdProvider
+from finance_downloader.runner import DownloadRunner
+from finance_downloader.utils.logging import setup_logging
 
 
 @pytest.fixture
@@ -72,6 +84,9 @@ def test_download_eod(mock_get, eodhd):
     assert not df.empty
     assert "open" in df.columns
     assert "close" in df.columns
+    assert "adjusted_close" in df.columns
+    assert "adj_close" not in df.columns
+    assert list(df["adjusted_close"]) == [153.5, 156.5]
     assert df.index.name == "date"
 
 
@@ -120,3 +135,75 @@ def test_get_last_available_date(mock_get, eodhd):
 
     result = eodhd.get_last_available_date("AAPL", DataType.EOD_PRICES)
     assert result == date(2024, 12, 31)
+
+
+@pytest.mark.parametrize(
+    "data_type",
+    [DataType.EOD_PRICES, DataType.DIVIDENDS, DataType.SPLITS, DataType.FUNDAMENTALS],
+)
+def test_eodhd_404_is_symbol_unknown_and_not_retried(monkeypatch, data_type):
+    monkeypatch.setenv("EODHD_API_KEY", "eodhd_secret_404_key")
+    provider = EodhdProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 404
+    resp.url = f"{BASE_URL}/eod/BAD.US?api_token=eodhd_secret_404_key"
+    resp.headers = {}
+    provider._session.get.return_value = resp
+
+    job = DownloadJob(
+        name="test",
+        provider="eodhd",
+        data_type=data_type,
+        symbols=["BAD"],
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+
+    assert exc_info.value.code == ErrorCode.SYMBOL_UNKNOWN
+    assert exc_info.value.retryable is False
+    assert provider._session.get.call_count == 1
+    assert "eodhd_secret_404_key" not in str(exc_info.value)
+
+
+def test_eodhd_failing_request_redacts_api_key_in_result_and_logs(monkeypatch, tmp_path):
+    secret = "EODHD_SECRET_TOKEN_999888"
+    monkeypatch.setenv("EODHD_API_KEY", secret)
+    setup_logging("INFO")
+    captured: list[str] = []
+    sink_id = logger.add(lambda msg: captured.append(str(msg)), level="INFO")
+
+    reg = ProviderRegistry()
+    reg.register(EodhdProvider)
+    provider = reg.get_provider("eodhd", ProviderConfig(api_key_env="EODHD_API_KEY"))
+    provider._session = MagicMock(spec=requests.Session)
+    provider._session.get.side_effect = requests.ConnectionError(
+        f"Failed GET {BASE_URL}/eod/AAPL.US?api_token={secret}&fmt=json"
+    )
+    provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
+    provider._get.retry.sleep = lambda _: None  # type: ignore[attr-defined]
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "data"),
+        providers={"eodhd": ProviderConfig(api_key_env="EODHD_API_KEY")},
+        jobs=[
+            DownloadJob(
+                name="eodhd_job",
+                provider="eodhd",
+                data_type=DataType.EOD_PRICES,
+                symbols=["AAPL"],
+            )
+        ],
+    )
+    try:
+        runner = DownloadRunner(cfg, reg)
+        results = runner.run_all_jobs()
+    finally:
+        logger.remove(sink_id)
+
+    res = results[0].results[0]
+    assert not res.success
+    assert res.error_code == ErrorCode.PROVIDER_TIMEOUT
+    assert provider._session.get.call_count == 3
+    assert secret not in (res.error or "")
+    assert all(secret not in line for line in captured)

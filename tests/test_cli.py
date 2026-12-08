@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from finance_downloader.cli import build_parser, cmd_fetch, cmd_run
+from finance_downloader.cli import build_parser, cmd_fetch, cmd_providers, cmd_run
 from finance_downloader.core.models import (
     DownloadResult,
     ErrorCode,
@@ -98,3 +98,15 @@ def test_cli_fetch_flags_and_error_code_output(capsys, monkeypatch, tmp_path):
     out_run = capsys.readouterr().out
     assert "BAD" in out_run
     assert "PROVIDER_AUTH" in out_run
+
+
+def test_cli_providers_shows_fred_without_required_key(capsys):
+    """CLI providers lists FRED as not requiring an API key."""
+    parser = build_parser()
+    args = parser.parse_args(["providers"])
+    rc = cmd_providers(args)
+    assert rc == 0
+    out = capsys.readouterr().out
+    fred_lines = [line for line in out.splitlines() if line.startswith("fred")]
+    assert len(fred_lines) == 1
+    assert "No" in fred_lines[0]

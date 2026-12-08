@@ -52,6 +52,7 @@ def test_download_eod(mock_ticker_cls, yahoo):
             "High": [155.0, 156.0, 157.0],
             "Low": [149.0, 150.0, 151.0],
             "Close": [154.0, 155.0, 156.0],
+            "Adj Close": [153.0, 154.0, 155.0],
             "Volume": [1000000, 1100000, 1200000],
         },
         index=dates,
@@ -69,6 +70,9 @@ def test_download_eod(mock_ticker_cls, yahoo):
     assert len(df) == 3
     assert "open" in df.columns
     assert "close" in df.columns
+    assert "adjusted_close" in df.columns
+    assert "adj_close" not in df.columns
+    assert list(df["adjusted_close"]) == [153.0, 154.0, 155.0]
     assert df.index.name == "date"
 
 

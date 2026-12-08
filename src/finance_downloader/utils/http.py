@@ -161,9 +161,14 @@ def get(
             retryable=True,
         )
 
+    body_snippet = ""
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str) and raw_text.strip():
+        body_snippet = f": {raw_text.strip()[:300]}"
+
     raise ProviderError(
         ErrorCode.PROVIDER_HTTP,
-        redact(f"HTTP {status} client error for {resp_url}"),
+        redact(f"HTTP {status} client error for {resp_url}{body_snippet}"),
         status=status,
         retryable=False,
     )

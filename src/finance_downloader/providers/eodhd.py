@@ -7,10 +7,12 @@ from datetime import date
 import pandas as pd
 import requests
 from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from finance_downloader.core.base_provider import BaseProvider
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import DataType, DownloadJob, ErrorCode, ProviderConfig
+from finance_downloader.utils import http
+from finance_downloader.utils.http import provider_retry, redact
 from finance_downloader.utils.rate_limiter import RateLimiter
 
 BASE_URL = "https://eodhd.com/api"
@@ -37,6 +39,7 @@ class EodhdProvider(BaseProvider):
         if config is None:
             config = ProviderConfig(api_key_env="EODHD_API_KEY")
         super().__init__(config)
+        self._session = requests.Session()
         self._limiter = RateLimiter(
             calls_per_minute=config.rate_limit_per_minute or 20
         )
@@ -45,19 +48,38 @@ class EodhdProvider(BaseProvider):
         """Ensure symbol has an exchange suffix."""
         return symbol if "." in symbol else f"{symbol}.US"
 
-    def _get(self, endpoint: str, params: dict | None = None) -> dict | list:
+    @provider_retry
+    def _get(
+        self,
+        endpoint: str,
+        params: dict | None = None,
+        *,
+        not_found: ErrorCode = ErrorCode.SYMBOL_UNKNOWN,
+    ) -> dict | list:
         """Make an authenticated GET request to EODHD API."""
         self._limiter.acquire()
-        params = params or {}
-        params["api_token"] = self.api_key
-        params["fmt"] = "json"
+        req_params = dict(params) if params else {}
+        req_params["api_token"] = self.api_key
+        req_params["fmt"] = "json"
 
         url = f"{BASE_URL}/{endpoint}"
-        resp = requests.get(url, params=params, timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+        resp = http.get(
+            self._session,
+            url,
+            params=req_params,
+            timeout=30,
+            not_found=not_found,
+        )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                redact(f"Invalid JSON response from EODHD for {endpoint}: {exc}"),
+                status=resp.status_code,
+                retryable=False,
+            ) from None
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, max=10))
     def download(self, job: DownloadJob, start_override: date | None = None) -> pd.DataFrame:
         symbol = job.symbols[0]
         data_type = job.data_type
@@ -90,13 +112,16 @@ class EodhdProvider(BaseProvider):
             return pd.DataFrame()
 
         df = pd.DataFrame(data)
+        if "date" not in df.columns:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"EODHD EOD response for '{symbol}' missing required 'date' column",
+                retryable=False,
+            )
         df["date"] = pd.to_datetime(df["date"])
         df = df.set_index("date")
-        df = df.rename(columns={
-            "adjusted_close": "adj_close",
-        })
 
-        cols = ["open", "high", "low", "close", "volume", "adj_close"]
+        cols = ["open", "high", "low", "close", "volume", "adjusted_close"]
         available = [c for c in cols if c in df.columns]
         return df[available]
 
