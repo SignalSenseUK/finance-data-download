@@ -24,8 +24,8 @@ def _redacted_exception(exc: BaseException, seen: dict[int, BaseException]) -> B
     copy = stand_in(redact(str(exc))).with_traceback(exc.__traceback__)
     notes = getattr(exc, "__notes__", None)
     if notes:
-        for note in notes:
-            copy.add_note(redact(str(note)))
+        # Assigned rather than add_note(), which only exists from Python 3.11.
+        copy.__notes__ = [redact(str(note)) for note in notes]
     seen[id(exc)] = copy
     if exc.__cause__ is not None:
         copy.__cause__ = _redacted_exception(exc.__cause__, seen)

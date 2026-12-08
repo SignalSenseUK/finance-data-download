@@ -37,6 +37,7 @@ _ISO_NAIVE_RE = r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$"
 _ISO_OFFSET_RE = (
     r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$"
 )
+_OFFSET_SUFFIX_RE = r"(Z|[+-]\d{2}:?\d{2})$"
 
 
 def _sanitize_symbol(symbol: str) -> str:
@@ -99,15 +100,12 @@ def _parse_csv_index(df: pd.DataFrame, *, index_tz: str | None = None) -> pd.Dat
                 return df
             except (ZoneInfoNotFoundError, KeyError, ValueError):
                 pass
-        try:
-            parsed = pd.to_datetime(values, format="ISO8601")
-            if isinstance(parsed, pd.DatetimeIndex):
-                df.index = parsed.rename(df.index.name)
-                return df
-        except ValueError:
-            pass
+        # Without utc=True, pandas 2 warns on mixed offsets and pandas 3 raises, so only a
+        # single shared offset is parsed as a fixed-offset index.
+        single_offset = values.str.extract(_OFFSET_SUFFIX_RE, expand=False).nunique() == 1
         df.index = pd.DatetimeIndex(
-            pd.to_datetime(values, format="ISO8601", utc=True), name=df.index.name
+            pd.to_datetime(values, format="ISO8601", utc=not single_offset),
+            name=df.index.name,
         )
         return df
 
@@ -341,37 +339,32 @@ class DataStorage:
             df = _parse_csv_index(pd.read_csv(buf, index_col=0), index_tz=index_tz)
         return _normalize_columns(df)
 
-    def _read_index_tz_for_data_path(self, data_path: Path) -> str | None:
+    def _stored_index_tz(self, symbol: str, data_type: str, subdir: str) -> str | None:
+        """IANA zone recorded for a CSV dataset's index; Parquet keeps its zone natively."""
         if self.storage_format != StorageFormat.CSV:
             return None
-        meta_path = data_path.with_name(f"{data_path.stem}.meta.json")
-        if not meta_path.exists():
-            return None
-        try:
-            with open(meta_path, encoding="utf-8") as f:
-                data = json.load(f)
-            tz = data.get("index_tz")
-            return tz if isinstance(tz, str) else None
-        except Exception:
-            return None
+        meta = self.read_meta(symbol, data_type, subdir)
+        return meta.index_tz if meta else None
 
-    def _read_unlocked(self, data_path: Path) -> pd.DataFrame:
+    def _read_unlocked(self, data_path: Path, *, index_tz: str | None = None) -> pd.DataFrame:
         if not data_path.exists():
             return pd.DataFrame()
         try:
             raw = data_path.read_bytes()
-            index_tz = self._read_index_tz_for_data_path(data_path)
             return self._read_from_bytes(raw, index_tz=index_tz)
         except Exception as e:
             logger.error(f"Error reading {data_path}: {e}")
             return pd.DataFrame()
 
-    def _read_existing_for_write(self, data_path: Path) -> pd.DataFrame:
+    def _read_existing_for_write(
+        self, symbol: str, data_type: str, subdir: str
+    ) -> pd.DataFrame:
         """Read the stored dataset for a merge, raising instead of treating damage as empty."""
+        data_path = self.get_data_path(symbol, data_type, subdir)
         if not data_path.exists():
             return pd.DataFrame()
         try:
-            index_tz = self._read_index_tz_for_data_path(data_path)
+            index_tz = self._stored_index_tz(symbol, data_type, subdir)
             return self._read_from_bytes(data_path.read_bytes(), index_tz=index_tz)
         except Exception as exc:
             raise ProviderError(
@@ -392,8 +385,7 @@ class DataStorage:
         end: date | None = None,
     ) -> int:
         """Count stored rows inside inclusive [start, end], raising ProviderError if unreadable."""
-        data_path = self.get_data_path(symbol, data_type, subdir)
-        existing = self._read_existing_for_write(data_path)
+        existing = self._read_existing_for_write(symbol, data_type, subdir)
         if existing.empty:
             return 0
         return int(window_mask(existing, start, end).sum())
@@ -418,8 +410,7 @@ class DataStorage:
                 logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping upsert")
                 return self.get_data_path(symbol, data_type, subdir)
 
-            data_path = self.get_data_path(symbol, data_type, subdir)
-            existing = self._read_existing_for_write(data_path)
+            existing = self._read_existing_for_write(symbol, data_type, subdir)
 
             if existing.empty:
                 combined = (
@@ -470,8 +461,6 @@ class DataStorage:
                 logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping replace_range")
                 return self.get_data_path(symbol, data_type, subdir)
 
-            data_path = self.get_data_path(symbol, data_type, subdir)
-
             if start is None and end is None:
                 combined = (
                     filtered.sort_index()
@@ -479,7 +468,7 @@ class DataStorage:
                     else filtered
                 )
             else:
-                existing = self._read_existing_for_write(data_path)
+                existing = self._read_existing_for_write(symbol, data_type, subdir)
                 if existing.empty or not isinstance(existing.index, pd.DatetimeIndex):
                     combined = (
                         filtered.sort_index()
@@ -600,7 +589,9 @@ class DataStorage:
     def read(self, symbol: str, data_type: str, subdir: str = "") -> pd.DataFrame:
         """Read a data file. Returns empty DataFrame if not found."""
         data_path = self.get_data_path(symbol, data_type, subdir)
-        return self._read_unlocked(data_path)
+        return self._read_unlocked(
+            data_path, index_tz=self._stored_index_tz(symbol, data_type, subdir)
+        )
 
     def read_meta(self, symbol: str, data_type: str, subdir: str = "") -> DownloadMetadata | None:
         """Read metadata sidecar for a data file."""

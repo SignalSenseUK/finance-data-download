@@ -523,6 +523,42 @@ def test_csv_text_index_is_left_unparsed(csv_storage):
     assert list(back.index) == ["10-K", "10-Q"]
 
 
+def _strip_index_tz(storage, symbol, data_type):
+    """Make a sidecar look like one written before index_tz existed."""
+    meta_path = storage.get_meta_path(symbol, data_type)
+    data = json.loads(meta_path.read_text(encoding="utf-8"))
+    data.pop("index_tz", None)
+    meta_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("tz_name", "timestamps", "expected_tz"),
+    [
+        # Offsets change across the DST switch: parsed as UTC.
+        ("Europe/Berlin", ["2024-03-28 00:00", "2024-04-02 00:00"], "UTC"),
+        # A single shared offset: parsed as that fixed offset.
+        ("America/New_York", ["2024-01-02 00:00", "2024-01-03 00:00"], "UTC-05:00"),
+    ],
+)
+def test_csv_offset_index_without_recorded_tz_reads_without_warnings(
+    csv_storage, tz_name, timestamps, expected_tz
+):
+    """Sidecars with no index_tz still parse offset indexes, warning-free on pandas 2 and 3."""
+    import warnings
+
+    idx = pd.DatetimeIndex(timestamps).tz_localize(tz_name).rename("date")
+    csv_storage.upsert(pd.DataFrame({"close": [1.0, 2.0]}, index=idx), "OLD", "eod_prices", "p")
+    _strip_index_tz(csv_storage, "OLD", "eod_prices")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        back = csv_storage.read("OLD", "eod_prices")
+    assert not caught
+    assert isinstance(back.index, pd.DatetimeIndex)
+    assert str(back.index.tz) == expected_tz
+    assert list(back.index) == list(idx)
+
+
 @pytest.mark.parametrize(
     ("tz_name", "timestamps", "expected_dates"),
     [

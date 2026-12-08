@@ -173,6 +173,7 @@ Worked example for the overnight run (`00:30` Europe/Athens on Saturday): that i
 | `refresh_mode: str \| None = None` | New. Effective mode of the last write |
 | `fetch_start`, `fetch_end: date \| None = None` | New. Window requested by the last successful fetch |
 | `exclude_date: date \| None = None` | New. Cutoff applied by the last write |
+| `index_tz: str \| None = None` | New. IANA zone name of a timezone-aware `DatetimeIndex` (`None` for naive, non-datetime or fixed-offset indexes). CSV readers convert offset timestamps back to this zone; without it, a single shared offset is read as a fixed offset and mixed offsets as UTC |
 | `package_version: str \| None = None` | New. `finance_downloader.__version__` of the writer |
 
 Reading v1 sidecars: v0.1 wrote naive **local** time. A `field_validator` MUST interpret a naive `last_downloaded` as the system local zone (`dt.astimezone()`) and convert it to UTC. It MUST NOT assume UTC.

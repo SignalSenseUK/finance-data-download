@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,7 +14,7 @@ from finance_downloader.core.base_provider import BaseProvider
 from finance_downloader.core.errors import ProviderError
 from finance_downloader.core.models import DataType, ErrorCode, ProviderConfig
 from finance_downloader.utils import http
-from finance_downloader.utils.logging import setup_logging
+from finance_downloader.utils.logging import _redacted_exception, setup_logging
 
 
 def _mock_response(status_code: int, url: str = "https://api.example.com/data", headers=None):
@@ -304,9 +305,7 @@ class TestSecretHandling:
             try:
                 raise requests.ConnectionError(f"url: /eod?api_token={params['api_token']}")
             except requests.ConnectionError as exc:
-                err = ValueError(f"wrapped failure for {params['api_token']}")
-                err.add_note(f"note with {params['api_token']} and context")
-                raise err from exc
+                raise ValueError(f"wrapped failure for {params['api_token']}") from exc
 
         try:
             failing_call({"api_token": secret})
@@ -318,7 +317,37 @@ class TestSecretHandling:
         assert "download crashed" in written
         assert "ValueError" in written
         assert "ConnectionError" in written
-        assert "note with ***" in written
+        assert secret not in written
+
+    def test_redacted_exception_copies_notes_on_any_python(self):
+        """Notes are copied by assigning __notes__, since add_note() needs Python 3.11."""
+        secret = "NOTE_SECRET_TOKEN_123456"
+        http.register_secret(secret)
+        exc = ValueError("boom")
+        exc.__notes__ = [f"note with {secret}"]
+
+        copy = _redacted_exception(exc, {})
+
+        assert copy.__notes__ == ["note with ***"]
+        assert exc.__notes__ == [f"note with {secret}"]
+
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="tracebacks show notes from 3.11")
+    def test_logged_exception_notes_are_redacted(self, tmp_path):
+        secret = "NOTE_SECRET_TOKEN_654321"
+        http.register_secret(secret)
+        log_file = tmp_path / "run.log"
+        setup_logging(level="INFO", log_file=str(log_file))
+
+        err = ValueError("wrapped failure")
+        err.add_note(f"note with {secret} and context")
+        try:
+            raise err
+        except ValueError:
+            logger.exception("download crashed")
+        logger.remove()
+
+        written = log_file.read_text(encoding="utf-8")
+        assert "note with *** and context" in written
         assert secret not in written
 
     def test_extra_values_are_redacted(self):
