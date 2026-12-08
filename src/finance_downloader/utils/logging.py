@@ -3,8 +3,16 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 from loguru import logger
+
+from finance_downloader.utils.http import redact
+
+
+def _redact_record(record: dict[str, Any]) -> None:
+    """Loguru patcher that redacts secrets and sensitive query params from messages."""
+    record["message"] = redact(record["message"])
 
 
 def setup_logging(level: str = "INFO", log_file: str | None = None) -> None:
@@ -15,8 +23,9 @@ def setup_logging(level: str = "INFO", log_file: str | None = None) -> None:
         level: Log level (DEBUG, INFO, WARNING, ERROR).
         log_file: Optional file path for log output with rotation.
     """
-    # Remove default handler
+    # Remove default handler and install redaction patcher
     logger.remove()
+    logger.configure(patcher=_redact_record)
 
     # Console handler with colour
     fmt = (

@@ -12,13 +12,12 @@ import os
 
 import pytest
 
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
-from finance_downloader.providers.fred import FredProvider
-from finance_downloader.providers.eodhd import EodhdProvider
-from finance_downloader.providers.yahoo import YahooProvider
+from finance_downloader.core.models import DataType, DownloadJob
 from finance_downloader.providers.alpha_vantage import AlphaVantageProvider
+from finance_downloader.providers.eodhd import EodhdProvider
 from finance_downloader.providers.finnhub import FinnhubProvider
-
+from finance_downloader.providers.fred import FredProvider
+from finance_downloader.providers.yahoo import YahooProvider
 
 pytestmark = pytest.mark.integration
 

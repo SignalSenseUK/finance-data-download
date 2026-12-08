@@ -1,44 +1,121 @@
-"""Storage module for writing/reading data files with metadata tracking."""
+"""Storage module for atomic, locked reading/writing of data files with metadata tracking."""
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
-from datetime import date, datetime
+import os
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
+from filelock import FileLock, Timeout
 from loguru import logger
 
-from finance_downloader.core.models import DownloadMetadata, StorageFormat
+from finance_downloader import __version__
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import DownloadMetadata, ErrorCode, StorageFormat
+
+_LOCK_TIMEOUT_SECONDS = 120
+_STALE_TMP_AGE_SECONDS = 3600
+_CONSISTENT_READ_RETRIES = 3
+_CONSISTENT_READ_SLEEP_SECONDS = 0.05
+
+
+def _sanitize_symbol(symbol: str) -> str:
+    return (
+        symbol.replace("/", "_")
+        .replace("\\", "_")
+        .replace(".", "_")
+        .replace(":", "_")
+    )
+
+
+def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename legacy adj_close column to adjusted_close when adjusted_close is absent."""
+    if not df.empty and "adj_close" in df.columns and "adjusted_close" not in df.columns:
+        return df.rename(columns={"adj_close": "adjusted_close"})
+    return df
+
+
+def _apply_exclude_date(df: pd.DataFrame, exclude_date: date | None) -> pd.DataFrame:
+    """Drop rows with index.date >= exclude_date when the index is a DatetimeIndex."""
+    if exclude_date is None or df.empty or not isinstance(df.index, pd.DatetimeIndex):
+        return df
+    return df[df.index.date < exclude_date]
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Fsync a directory on POSIX systems to persist rename operations."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        # Some filesystems do not support fsync on directories
+        pass
+
+
+def _compute_bytes_hash(raw: bytes) -> str:
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
 class DataStorage:
     """
-    Handles reading and writing data files with companion metadata sidecars.
+    Handles atomic, locked reading and writing of data files with companion metadata sidecars.
 
     Directory layout:
         {base_dir}/{subdir}/{symbol}_{data_type}.{parquet|csv}
         {base_dir}/{subdir}/{symbol}_{data_type}.meta.json
+        {base_dir}/{subdir}/.{symbol}_{data_type}.lock
     """
 
-    def __init__(self, base_dir: str | Path, storage_format: StorageFormat = StorageFormat.PARQUET):
+    def __init__(
+        self,
+        base_dir: str | Path,
+        storage_format: StorageFormat = StorageFormat.PARQUET,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ):
         self.base_dir = Path(base_dir)
         self.storage_format = storage_format
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def _now_utc(self) -> datetime:
+        dt = self._clock()
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
 
     def _get_dir(self, subdir: str) -> Path:
         path = self.base_dir / subdir if subdir else self.base_dir
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _stem(self, symbol: str, data_type: str) -> str:
+        return f"{_sanitize_symbol(symbol)}_{data_type}"
+
     def _data_filename(self, symbol: str, data_type: str) -> str:
-        safe_symbol = symbol.replace("/", "_").replace("\\", "_").replace(".", "_")
         ext = "parquet" if self.storage_format == StorageFormat.PARQUET else "csv"
-        return f"{safe_symbol}_{data_type}.{ext}"
+        return f"{self._stem(symbol, data_type)}.{ext}"
 
     def _meta_filename(self, symbol: str, data_type: str) -> str:
-        safe_symbol = symbol.replace("/", "_").replace("\\", "_").replace(".", "_")
-        return f"{safe_symbol}_{data_type}.meta.json"
+        return f"{self._stem(symbol, data_type)}.meta.json"
+
+    def _lock_path(self, symbol: str, data_type: str, subdir: str = "") -> Path:
+        return self._get_dir(subdir) / f".{self._stem(symbol, data_type)}.lock"
 
     def get_data_path(self, symbol: str, data_type: str, subdir: str = "") -> Path:
         return self._get_dir(subdir) / self._data_filename(symbol, data_type)
@@ -46,7 +123,292 @@ class DataStorage:
     def get_meta_path(self, symbol: str, data_type: str, subdir: str = "") -> Path:
         return self._get_dir(subdir) / self._meta_filename(symbol, data_type)
 
+    @contextmanager
+    def _dataset_lock(self, symbol: str, data_type: str, subdir: str = ""):
+        lock_path = self._lock_path(symbol, data_type, subdir)
+        lock = FileLock(str(lock_path), timeout=_LOCK_TIMEOUT_SECONDS)
+        try:
+            with lock:
+                yield
+        except Timeout as exc:
+            raise ProviderError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Timed out acquiring storage lock for {symbol}/{data_type}",
+                retryable=False,
+            ) from exc
+
+    def _cleanup_stale_temps(self, target_path: Path) -> None:
+        """Remove .<filename>.*.tmp files older than one hour."""
+        now = time.time()
+        pattern = f".{target_path.name}.*.tmp"
+        for tmp in target_path.parent.glob(pattern):
+            try:
+                if now - tmp.stat().st_mtime > _STALE_TMP_AGE_SECONDS:
+                    tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _atomic_write_df(self, df: pd.DataFrame, data_path: Path) -> None:
+        """Write a DataFrame to a temp file, fsync, and atomically replace data_path."""
+        self._cleanup_stale_temps(data_path)
+        tmp_path = data_path.parent / f".{data_path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            if self.storage_format == StorageFormat.PARQUET:
+                with open(tmp_path, "wb") as f:
+                    df.to_parquet(f, compression="snappy", index=True, engine="pyarrow")
+                    f.flush()
+                    os.fsync(f.fileno())
+            else:
+                with open(tmp_path, "w", newline="") as f:
+                    df.to_csv(f, index=True)
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.replace(tmp_path, data_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _atomic_write_meta(self, meta: DownloadMetadata, meta_path: Path) -> None:
+        """Write metadata JSON to a temp file, fsync, and atomically replace meta_path."""
+        self._cleanup_stale_temps(meta_path)
+        tmp_path = meta_path.parent / f".{meta_path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            payload = json.dumps(meta.model_dump(mode="json"), indent=2, default=str)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, meta_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _write_dataset_locked(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        data_type: str,
+        provider: str,
+        subdir: str,
+        *,
+        exclude_date: date | None = None,
+        meta_updates: dict[str, Any] | None = None,
+    ) -> Path:
+        """Write data and metadata atomically. Caller MUST hold _dataset_lock."""
+        data_path = self.get_data_path(symbol, data_type, subdir)
+        meta_path = self.get_meta_path(symbol, data_type, subdir)
+
+        # 1. Atomically replace data file first
+        self._atomic_write_df(df, data_path)
+
+        # 2. Compute date bounds
+        first_data_date: date | None = None
+        last_data_date: date | None = None
+        if isinstance(df.index, pd.DatetimeIndex) and len(df) > 0:
+            first_data_date = df.index.min().date()
+            last_data_date = df.index.max().date()
+        elif "date" in df.columns and len(df) > 0:
+            parsed_dates = pd.to_datetime(df["date"])
+            first_data_date = parsed_dates.min().date()
+            last_data_date = parsed_dates.max().date()
+
+        now = self._now_utc()
+        meta_fields: dict[str, Any] = {
+            "schema_version": 2,
+            "provider": provider,
+            "symbol": symbol,
+            "data_type": data_type,
+            "last_downloaded": now,
+            "last_checked": now,
+            "first_data_date": first_data_date,
+            "last_data_date": last_data_date,
+            "row_count": len(df),
+            "exclude_date": exclude_date,
+            "package_version": __version__,
+        }
+        if meta_updates:
+            meta_fields.update(meta_updates)
+
+        meta = DownloadMetadata(**meta_fields)
+        meta.compute_file_hash(data_path)
+
+        # 3. Atomically replace metadata sidecar after data
+        self._atomic_write_meta(meta, meta_path)
+
+        # 4. Fsync parent directory on POSIX
+        _fsync_dir(data_path.parent)
+
+        logger.debug(f"Wrote {len(df)} rows to {data_path}")
+        return data_path
+
+    def _read_from_bytes(self, raw: bytes) -> pd.DataFrame:
+        buf = io.BytesIO(raw)
+        if self.storage_format == StorageFormat.PARQUET:
+            df = pd.read_parquet(buf, engine="pyarrow")
+        else:
+            df = pd.read_csv(buf, index_col=0, parse_dates=True)
+        return _normalize_columns(df)
+
+    def _read_unlocked(self, data_path: Path) -> pd.DataFrame:
+        if not data_path.exists():
+            return pd.DataFrame()
+        try:
+            raw = data_path.read_bytes()
+            return self._read_from_bytes(raw)
+        except Exception as e:
+            logger.error(f"Error reading {data_path}: {e}")
+            return pd.DataFrame()
+
     # ── Write ──────────────────────────────────────────────────────────
+
+    def upsert(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        data_type: str,
+        provider: str,
+        subdir: str = "",
+        *,
+        exclude_date: date | None = None,
+        meta_updates: dict[str, Any] | None = None,
+    ) -> Path:
+        """Merge rows into an existing dataset, overwriting matching index rows (keep='last')."""
+        with self._dataset_lock(symbol, data_type, subdir):
+            filtered = _apply_exclude_date(df, exclude_date)
+            if filtered.empty:
+                logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping upsert")
+                return self.get_data_path(symbol, data_type, subdir)
+
+            data_path = self.get_data_path(symbol, data_type, subdir)
+            existing = self._read_unlocked(data_path)
+
+            if existing.empty:
+                combined = (
+                    filtered.sort_index()
+                    if isinstance(filtered.index, pd.DatetimeIndex)
+                    else filtered
+                )
+            else:
+                combined = pd.concat([existing, filtered])
+                if isinstance(combined.index, pd.DatetimeIndex):
+                    combined = combined[~combined.index.duplicated(keep="last")]
+                    combined = combined.sort_index()
+                else:
+                    combined = combined.drop_duplicates(keep="last")
+
+            return self._write_dataset_locked(
+                combined,
+                symbol,
+                data_type,
+                provider,
+                subdir,
+                exclude_date=exclude_date,
+                meta_updates=meta_updates,
+            )
+
+    def replace_range(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        data_type: str,
+        provider: str,
+        subdir: str = "",
+        *,
+        start: date | None = None,
+        end: date | None = None,
+        exclude_date: date | None = None,
+        meta_updates: dict[str, Any] | None = None,
+    ) -> Path:
+        """Replace all stored rows inside [start, end] with df, keeping rows outside the window."""
+        with self._dataset_lock(symbol, data_type, subdir):
+            filtered = _apply_exclude_date(df, exclude_date)
+            if filtered.empty:
+                logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping replace_range")
+                return self.get_data_path(symbol, data_type, subdir)
+
+            data_path = self.get_data_path(symbol, data_type, subdir)
+
+            if start is None and end is None:
+                combined = (
+                    filtered.sort_index()
+                    if isinstance(filtered.index, pd.DatetimeIndex)
+                    else filtered
+                )
+            else:
+                existing = self._read_unlocked(data_path)
+                if existing.empty or not isinstance(existing.index, pd.DatetimeIndex):
+                    combined = (
+                        filtered.sort_index()
+                        if isinstance(filtered.index, pd.DatetimeIndex)
+                        else filtered
+                    )
+                else:
+                    dates = existing.index.date
+                    in_window = np.ones(len(existing), dtype=bool)
+                    if start is not None:
+                        in_window &= dates >= start
+                    if end is not None:
+                        in_window &= dates <= end
+                    outside = existing[~in_window]
+                    if outside.empty:
+                        combined = filtered
+                    else:
+                        combined = pd.concat([outside, filtered])
+                    if isinstance(combined.index, pd.DatetimeIndex):
+                        combined = combined.sort_index()
+
+            return self._write_dataset_locked(
+                combined,
+                symbol,
+                data_type,
+                provider,
+                subdir,
+                exclude_date=exclude_date,
+                meta_updates=meta_updates,
+            )
+
+    def touch_checked(
+        self,
+        symbol: str,
+        data_type: str,
+        provider: str,
+        subdir: str = "",
+        *,
+        fetch_start: date | None = None,
+        fetch_end: date | None = None,
+    ) -> None:
+        """Update last_checked and fetch window in metadata without touching the data file.
+
+        Creates nothing if the dataset does not exist.
+        """
+        target_dir = self.base_dir / subdir if subdir else self.base_dir
+        if (
+            not (target_dir / self._meta_filename(symbol, data_type)).exists()
+            or not (target_dir / self._data_filename(symbol, data_type)).exists()
+        ):
+            return
+
+        with self._dataset_lock(symbol, data_type, subdir):
+            meta_path = self.get_meta_path(symbol, data_type, subdir)
+            data_path = self.get_data_path(symbol, data_type, subdir)
+            if not meta_path.exists() or not data_path.exists():
+                return
+
+            meta = self.read_meta(symbol, data_type, subdir)
+            if meta is None:
+                return
+
+            updated = meta.model_copy(
+                update={
+                    "schema_version": 2,
+                    "last_checked": self._now_utc(),
+                    "fetch_start": fetch_start,
+                    "fetch_end": fetch_end,
+                    "package_version": __version__,
+                }
+            )
+            self._atomic_write_meta(updated, meta_path)
+            _fsync_dir(meta_path.parent)
 
     def write(
         self,
@@ -55,39 +417,22 @@ class DataStorage:
         data_type: str,
         provider: str,
         subdir: str = "",
+        *,
+        exclude_date: date | None = None,
+        meta_updates: dict[str, Any] | None = None,
     ) -> Path:
-        """Write a DataFrame and its metadata sidecar. Returns the data file path."""
-        if df.empty:
-            logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping write")
-            return self.get_data_path(symbol, data_type, subdir)
-
-        data_path = self.get_data_path(symbol, data_type, subdir)
-
-        if self.storage_format == StorageFormat.PARQUET:
-            df.to_parquet(data_path, compression="snappy", index=True, engine="pyarrow")
-        else:
-            df.to_csv(data_path, index=True)
-
-        # Determine the last data date
-        last_data_date = None
-        if isinstance(df.index, pd.DatetimeIndex) and len(df) > 0:
-            last_data_date = df.index.max().date()
-        elif "date" in df.columns and len(df) > 0:
-            last_data_date = pd.to_datetime(df["date"]).max().date()
-
-        meta = DownloadMetadata(
-            provider=provider,
-            symbol=symbol,
-            data_type=data_type,
-            last_downloaded=datetime.now(),
-            last_data_date=last_data_date,
-            row_count=len(df),
+        """Write a DataFrame and its metadata sidecar (alias of replace_range(None, None))."""
+        return self.replace_range(
+            df,
+            symbol,
+            data_type,
+            provider,
+            subdir,
+            start=None,
+            end=None,
+            exclude_date=exclude_date,
+            meta_updates=meta_updates,
         )
-        meta.compute_file_hash(data_path)
-        self._write_meta(meta, symbol, data_type, subdir)
-
-        logger.debug(f"Wrote {len(df)} rows to {data_path}")
-        return data_path
 
     def append(
         self,
@@ -96,39 +441,27 @@ class DataStorage:
         data_type: str,
         provider: str,
         subdir: str = "",
+        *,
+        exclude_date: date | None = None,
+        meta_updates: dict[str, Any] | None = None,
     ) -> Path:
-        """Append new data to an existing file, deduplicating by index."""
-        existing = self.read(symbol, data_type, subdir)
-
-        if existing.empty:
-            return self.write(new_df, symbol, data_type, provider, subdir)
-
-        combined = pd.concat([existing, new_df])
-        if isinstance(combined.index, pd.DatetimeIndex):
-            combined = combined[~combined.index.duplicated(keep="last")]
-            combined = combined.sort_index()
-        else:
-            combined = combined.drop_duplicates(keep="last")
-
-        return self.write(combined, symbol, data_type, provider, subdir)
+        """Append new data to an existing file, deduplicating by index (alias of upsert)."""
+        return self.upsert(
+            new_df,
+            symbol,
+            data_type,
+            provider,
+            subdir,
+            exclude_date=exclude_date,
+            meta_updates=meta_updates,
+        )
 
     # ── Read ───────────────────────────────────────────────────────────
 
     def read(self, symbol: str, data_type: str, subdir: str = "") -> pd.DataFrame:
         """Read a data file. Returns empty DataFrame if not found."""
         data_path = self.get_data_path(symbol, data_type, subdir)
-
-        if not data_path.exists():
-            return pd.DataFrame()
-
-        try:
-            if self.storage_format == StorageFormat.PARQUET:
-                return pd.read_parquet(data_path, engine="pyarrow")
-            else:
-                return pd.read_csv(data_path, index_col=0, parse_dates=True)
-        except Exception as e:
-            logger.error(f"Error reading {data_path}: {e}")
-            return pd.DataFrame()
+        return self._read_unlocked(data_path)
 
     def read_meta(self, symbol: str, data_type: str, subdir: str = "") -> DownloadMetadata | None:
         """Read metadata sidecar for a data file."""
@@ -136,19 +469,56 @@ class DataStorage:
         if not meta_path.exists():
             return None
         try:
-            with open(meta_path) as f:
+            with open(meta_path, encoding="utf-8") as f:
                 data = json.load(f)
             return DownloadMetadata(**data)
         except Exception as e:
             logger.error(f"Error reading metadata {meta_path}: {e}")
             return None
 
-    def _write_meta(
-        self, meta: DownloadMetadata, symbol: str, data_type: str, subdir: str
-    ) -> None:
-        meta_path = self.get_meta_path(symbol, data_type, subdir)
-        with open(meta_path, "w") as f:
-            json.dump(meta.model_dump(mode="json"), f, indent=2, default=str)
+    def read_consistent(
+        self, symbol: str, data_type: str, subdir: str = ""
+    ) -> tuple[pd.DataFrame, DownloadMetadata | None]:
+        """Read metadata and data consistently, retrying on file_hash mismatch."""
+        data_path = self.get_data_path(symbol, data_type, subdir)
+        df = pd.DataFrame()
+        meta: DownloadMetadata | None = None
+
+        for attempt in range(_CONSISTENT_READ_RETRIES + 1):
+            meta = self.read_meta(symbol, data_type, subdir)
+            if not data_path.exists():
+                df = pd.DataFrame()
+                if meta is None:
+                    return df, None
+                if attempt < _CONSISTENT_READ_RETRIES:
+                    time.sleep(_CONSISTENT_READ_SLEEP_SECONDS)
+                    continue
+                logger.warning(
+                    f"Consistent read for {symbol}/{data_type}: "
+                    "metadata exists but data file missing"
+                )
+                return df, meta
+
+            try:
+                raw = data_path.read_bytes()
+                actual_hash = _compute_bytes_hash(raw)
+                df = self._read_from_bytes(raw)
+            except Exception as e:
+                logger.error(f"Error reading {data_path}: {e}")
+                df = pd.DataFrame()
+                actual_hash = ""
+
+            if meta is None or not meta.file_hash or actual_hash == meta.file_hash:
+                return df, meta
+
+            if attempt < _CONSISTENT_READ_RETRIES:
+                time.sleep(_CONSISTENT_READ_SLEEP_SECONDS)
+
+        logger.warning(
+            f"Consistent read for {symbol}/{data_type} failed hash verification after "
+            f"{_CONSISTENT_READ_RETRIES} retries"
+        )
+        return df, meta
 
     # ── Query ──────────────────────────────────────────────────────────
 
@@ -171,7 +541,7 @@ class DataStorage:
 
         for meta_file in sorted(target_dir.rglob("*.meta.json")):
             try:
-                with open(meta_file) as f:
+                with open(meta_file, encoding="utf-8") as f:
                     data = json.load(f)
                 meta = DownloadMetadata(**data)
                 results.append(

@@ -9,7 +9,8 @@ from datetime import date
 import pandas as pd
 from loguru import logger
 
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
+from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig, RefreshMode
+from finance_downloader.utils.http import register_secret
 
 
 class BaseProvider(ABC):
@@ -32,6 +33,8 @@ class BaseProvider(ABC):
         self._api_key: str | None = None
         if self.config.api_key_env:
             self._api_key = os.environ.get(self.config.api_key_env)
+            if self._api_key:
+                register_secret(self._api_key)
 
     @property
     def api_key(self) -> str | None:
@@ -78,6 +81,10 @@ class BaseProvider(ABC):
         if self.requires_api_key() and not self._api_key:
             return False
         return True
+
+    def default_refresh_mode(self, data_type: DataType) -> RefreshMode:
+        """Default refresh mode for this provider and data type."""
+        return RefreshMode.INCREMENTAL
 
     def supports(self, data_type: DataType) -> bool:
         """Check if this provider supports a given data type."""

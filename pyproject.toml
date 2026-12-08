@@ -20,6 +20,7 @@ dependencies = [
     "finnhub-python>=2.4",
     "tenacity>=8.0",
     "python-dotenv>=1.0",
+    "filelock>=3.12",
 ]
 
 [project.optional-dependencies]

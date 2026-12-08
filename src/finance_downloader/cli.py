@@ -8,7 +8,12 @@ from datetime import date
 
 from finance_downloader import __version__
 from finance_downloader.config import load_config
-from finance_downloader.core.models import AppConfig, ProviderConfig, StorageFormat
+from finance_downloader.core.models import (
+    AppConfig,
+    ProviderConfig,
+    RefreshMode,
+    StorageFormat,
+)
 from finance_downloader.core.registry import ProviderRegistry, registry
 from finance_downloader.core.storage import DataStorage
 from finance_downloader.runner import DownloadRunner
@@ -43,6 +48,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"All jobs completed successfully ({total_ok} symbols downloaded)")
         return 0
     else:
+        for job_res in results:
+            for sym_res in job_res.results:
+                if not sym_res.success:
+                    code = sym_res.error_code.value if sym_res.error_code else "UNKNOWN"
+                    print(
+                        f"  FAILED [{job_res.job_name}] {sym_res.symbol} "
+                        f"({code}): {sym_res.error or ''}"
+                    )
         print(f"Completed with errors: {total_ok} succeeded, {total_fail} failed")
         return 1
 
@@ -62,6 +75,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     start = date.fromisoformat(args.start_date) if args.start_date else None
     end = date.fromisoformat(args.end_date) if args.end_date else None
 
+    refresh_mode = RefreshMode(args.refresh_mode) if args.refresh_mode else None
+
     result = runner.run_adhoc(
         provider_name=args.provider,
         data_type=args.data_type,
@@ -69,12 +84,18 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         start_date=start,
         end_date=end,
         output_subdir=args.subdir,
+        refresh_mode=refresh_mode,
+        overlap_days=args.overlap_days,
     )
 
     if result.all_succeeded:
         print(f"Downloaded {result.successful} symbols successfully")
         return 0
     else:
+        for sym_res in result.results:
+            if not sym_res.success:
+                code = sym_res.error_code.value if sym_res.error_code else "UNKNOWN"
+                print(f"  FAILED {sym_res.symbol} ({code}): {sym_res.error or ''}")
         print(f"{result.successful} succeeded, {result.failed} failed")
         return 1
 
@@ -145,6 +166,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--output-dir", "-o", default="./data", help="Output directory")
     p_fetch.add_argument("--subdir", default="", help="Output subdirectory")
     p_fetch.add_argument("--format", default="parquet", choices=["parquet", "csv"])
+    p_fetch.add_argument(
+        "--refresh-mode",
+        choices=["incremental", "rolling_overlap", "full"],
+        default=None,
+        help="Refresh mode (defaults to provider default)",
+    )
+    p_fetch.add_argument(
+        "--overlap-days",
+        type=int,
+        default=14,
+        help="Calendar days to overlap in rolling_overlap mode (default: 14)",
+    )
     p_fetch.add_argument("--log-level", default="INFO")
 
     # providers

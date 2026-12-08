@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import date
+import json
+import os
+import threading
+import time
+from datetime import date, datetime, timezone
+from unittest.mock import patch
 
 import pandas as pd
+import pytest
+
+from finance_downloader import __version__
+from finance_downloader.core.errors import ProviderError
+from finance_downloader.core.models import DownloadMetadata, ErrorCode, StorageFormat
+from finance_downloader.core.storage import DataStorage
 
 
 def test_write_and_read_parquet(storage, sample_eod_df):
@@ -117,3 +128,292 @@ def test_subdirectory_storage(storage, sample_eod_df):
     # Should not be found in root
     root_result = storage.read("AAPL", "eod_prices")
     assert root_result.empty
+
+
+def test_atomic_write_leaves_no_tmp_on_success_or_failure(storage, sample_eod_df):
+    """Atomic writes leave no .tmp files on success or mid-write failure."""
+    storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+    data_dir = storage.base_dir
+    assert list(data_dir.glob("*.tmp")) == []
+
+    # Simulate a write failure while writing a second update
+    original_df = storage.read("AAPL", "eod_prices")
+    with patch.object(pd.DataFrame, "to_parquet", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+
+    assert list(data_dir.glob("*.tmp")) == []
+    # Existing dataset remains intact
+    pd.testing.assert_frame_equal(storage.read("AAPL", "eod_prices"), original_df)
+
+
+def test_data_replaced_before_metadata(storage, sample_eod_df):
+    """Data file is atomically replaced before the metadata sidecar."""
+    replaced_targets: list[str] = []
+    real_replace = os.replace
+
+    def tracking_replace(src, dst):
+        replaced_targets.append(os.path.basename(str(dst)))
+        return real_replace(src, dst)
+
+    with patch("finance_downloader.core.storage.os.replace", side_effect=tracking_replace):
+        storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+
+    assert replaced_targets == ["AAPL_eod_prices.parquet", "AAPL_eod_prices.meta.json"]
+
+
+def test_concurrent_upserts_lose_no_rows(storage):
+    """Two threads upserting disjoint rows into one dataset lose nothing."""
+    dates_a = pd.date_range("2024-01-01", periods=20, freq="B")
+    dates_b = pd.date_range("2024-03-01", periods=20, freq="B")
+
+    df_a = pd.DataFrame({"close": range(20)}, index=pd.DatetimeIndex(dates_a, name="date"))
+    df_b = pd.DataFrame({"close": range(100, 120)}, index=pd.DatetimeIndex(dates_b, name="date"))
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def worker(df):
+        try:
+            barrier.wait(timeout=5)
+            storage.upsert(df, "AAPL", "eod_prices", "yahoo")
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(df_a,))
+    t2 = threading.Thread(target=worker, args=(df_b,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors
+    result = storage.read("AAPL", "eod_prices")
+    assert len(result) == 40
+    meta = storage.read_meta("AAPL", "eod_prices")
+    assert meta is not None
+    assert meta.row_count == 40
+    assert meta.first_data_date == date(2024, 1, 1)
+    assert meta.last_data_date == dates_b[-1].date()
+
+
+def test_exclude_date_drops_rows(storage, sample_eod_df):
+    """exclude_date drops rows with index.date >= exclude_date."""
+    # sample_eod_df has 2024-01-02, 03, 04, 05, 08
+    storage.upsert(
+        sample_eod_df,
+        "AAPL",
+        "eod_prices",
+        "yahoo",
+        exclude_date=date(2024, 1, 5),
+    )
+
+    result = storage.read("AAPL", "eod_prices")
+    assert len(result) == 3
+    assert result.index.max().date() == date(2024, 1, 4)
+
+    meta = storage.read_meta("AAPL", "eod_prices")
+    assert meta is not None
+    assert meta.exclude_date == date(2024, 1, 5)
+    assert meta.last_data_date == date(2024, 1, 4)
+
+
+def test_legacy_adj_close_read_as_adjusted_close_and_upsert_merges(storage):
+    """Legacy adj_close column is mapped to adjusted_close on read and upsert."""
+    dates1 = pd.date_range("2024-01-02", periods=2, freq="B")
+    v1_df = pd.DataFrame(
+        {"close": [100.0, 101.0], "adj_close": [99.0, 100.0]},
+        index=pd.DatetimeIndex(dates1, name="date"),
+    )
+    # Write raw Parquet file simulating a v0.1 file with adj_close
+    data_path = storage.get_data_path("AAPL", "eod_prices")
+    v1_df.to_parquet(data_path, engine="pyarrow")
+
+    read_back = storage.read("AAPL", "eod_prices")
+    assert "adjusted_close" in read_back.columns
+    assert "adj_close" not in read_back.columns
+    assert list(read_back["adjusted_close"]) == [99.0, 100.0]
+
+    # Upsert v0.2 data with adjusted_close -> single adjusted_close column, never both
+    dates2 = pd.date_range("2024-01-04", periods=2, freq="B")
+    v2_df = pd.DataFrame(
+        {"close": [102.0, 103.0], "adjusted_close": [101.0, 102.0]},
+        index=pd.DatetimeIndex(dates2, name="date"),
+    )
+    storage.upsert(v2_df, "AAPL", "eod_prices", "yahoo")
+
+    merged = storage.read("AAPL", "eod_prices")
+    assert list(merged.columns) == ["close", "adjusted_close"]
+    assert "adj_close" not in merged.columns
+    assert len(merged) == 4
+
+
+def test_v1_sidecar_naive_local_to_utc_and_schema_version(storage, sample_eod_df, monkeypatch):
+    """v1 sidecar without schema_version parses as 1 and converts naive local time to UTC."""
+    # Force a non-UTC local timezone (America/New_York = UTC-5 in Jan) so local != UTC
+    monkeypatch.setenv("TZ", "America/New_York")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        v1_sidecar = {
+            "provider": "yahoo",
+            "symbol": "AAPL",
+            "data_type": "eod_prices",
+            "last_downloaded": "2024-01-15T12:00:00",  # naive local EST (17:00 UTC)
+            "last_data_date": "2024-01-08",
+            "row_count": 5,
+            "file_hash": "sha256:abc",
+        }
+        meta_path = storage.get_meta_path("AAPL", "eod_prices")
+        meta_path.write_text(json.dumps(v1_sidecar), encoding="utf-8")
+
+        meta_v1 = storage.read_meta("AAPL", "eod_prices")
+        assert meta_v1 is not None
+        assert meta_v1.schema_version == 1
+        assert meta_v1.last_downloaded.tzinfo == timezone.utc
+        expected_utc = datetime(2024, 1, 15, 12, 0, 0).astimezone().astimezone(timezone.utc)
+        assert meta_v1.last_downloaded == expected_utc
+        if hasattr(time, "tzset"):
+            assert meta_v1.last_downloaded == datetime(2024, 1, 15, 17, 0, 0, tzinfo=timezone.utc)
+    finally:
+        monkeypatch.delenv("TZ", raising=False)
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+    # v0.2 writes schema_version == 2 with UTC timestamps and package_version
+    storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+    meta_v2 = storage.read_meta("AAPL", "eod_prices")
+    assert meta_v2 is not None
+    assert meta_v2.schema_version == 2
+    assert meta_v2.last_downloaded.tzinfo == timezone.utc
+    assert meta_v2.last_checked is not None
+    assert meta_v2.last_checked.tzinfo == timezone.utc
+    assert meta_v2.first_data_date == date(2024, 1, 2)
+    assert meta_v2.last_data_date == date(2024, 1, 8)
+    assert meta_v2.package_version == __version__
+
+
+def test_replace_range_preserves_outside_rows_and_duplicate_timestamps(storage):
+    """replace_range replaces rows inside [start, end] and preserves outside rows & duplicates."""
+    idx = pd.DatetimeIndex(
+        [
+            "2024-01-01 08:30:00+00:00",
+            "2024-01-05 13:30:00+00:00",
+            "2024-01-05 13:30:00+00:00",
+            "2024-01-15 10:00:00+00:00",
+        ],
+        name="datetime_utc",
+    )
+    initial = pd.DataFrame({"event": ["A", "B1", "B2", "C"]}, index=idx)
+    storage.replace_range(initial, "economic_calendar", "economic_calendar", "finnhub")
+
+    # Replace [2024-01-03, 2024-01-10] with two events sharing a timestamp
+    new_idx = pd.DatetimeIndex(
+        [
+            "2024-01-06 14:00:00+00:00",
+            "2024-01-06 14:00:00+00:00",
+        ],
+        name="datetime_utc",
+    )
+    replacement = pd.DataFrame({"event": ["D1", "D2"]}, index=new_idx)
+    storage.replace_range(
+        replacement,
+        "economic_calendar",
+        "economic_calendar",
+        "finnhub",
+        start=date(2024, 1, 3),
+        end=date(2024, 1, 10),
+    )
+
+    result = storage.read("economic_calendar", "economic_calendar")
+    assert list(result["event"]) == ["A", "D1", "D2", "C"]
+
+
+def test_touch_checked_updates_meta_only_and_skips_missing(tmp_data_dir, sample_eod_df):
+    """touch_checked updates last_checked & fetch window without touching data or creating files."""
+    t1 = datetime(2025, 1, 10, 12, 0, tzinfo=timezone.utc)
+    t2 = datetime(2025, 1, 10, 18, 0, tzinfo=timezone.utc)
+    clock_val = [t1]
+    st = DataStorage(tmp_data_dir, StorageFormat.PARQUET, clock=lambda: clock_val[0])
+
+    # Non-existent dataset -> creates nothing (not even subdir)
+    st.touch_checked("MISSING", "eod_prices", "yahoo", subdir="nonexistent")
+    assert not (tmp_data_dir / "nonexistent").exists()
+
+    # Existing dataset -> updates last_checked without changing data file or last_downloaded
+    data_path = st.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+    mtime_before = data_path.stat().st_mtime_ns
+    meta_before = st.read_meta("AAPL", "eod_prices")
+    assert meta_before is not None
+
+    clock_val[0] = t2
+    st.touch_checked(
+        "AAPL",
+        "eod_prices",
+        "yahoo",
+        fetch_start=date(2024, 1, 9),
+        fetch_end=date(2025, 1, 10),
+    )
+
+    assert data_path.stat().st_mtime_ns == mtime_before
+    meta_after = st.read_meta("AAPL", "eod_prices")
+    assert meta_after is not None
+    assert meta_after.last_downloaded == t1
+    assert meta_after.last_checked == t2
+    assert meta_after.fetch_start == date(2024, 1, 9)
+    assert meta_after.fetch_end == date(2025, 1, 10)
+    assert meta_after.file_hash == meta_before.file_hash
+
+
+def test_read_consistent_retries_on_hash_mismatch(storage, sample_eod_df):
+    """read_consistent returns matching pair cleanly and retries + warns on persistent mismatch."""
+    storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+    df, meta = storage.read_consistent("AAPL", "eod_prices")
+    assert len(df) == 5
+    assert meta is not None
+
+    # Corrupt file_hash in metadata to force mismatch retries
+    meta_path = storage.get_meta_path("AAPL", "eod_prices")
+    bad_meta = DownloadMetadata(
+        **{**meta.model_dump(), "file_hash": "sha256:0000000000000000"}
+    )
+    meta_path.write_text(json.dumps(bad_meta.model_dump(mode="json"), default=str))
+
+    with patch("finance_downloader.core.storage.time.sleep") as mock_sleep:
+        df2, meta2 = storage.read_consistent("AAPL", "eod_prices")
+        assert len(df2) == 5
+        assert meta2 is not None
+        assert mock_sleep.call_count == 3
+
+
+def test_colon_sanitized_in_filename(storage, sample_eod_df):
+    """Colons in CFTC-style symbols are sanitized to underscores."""
+    path = storage.write(sample_eod_df, "gpe5-46if:13874A", "positioning", "cftc")
+    assert path.name == "gpe5-46if_13874A_positioning.parquet"
+    assert storage.exists("gpe5-46if:13874A", "positioning")
+
+
+def test_stale_tmp_cleaned_on_next_write(storage, sample_eod_df):
+    """Stale .<filename>.*.tmp files older than 1 hour are removed on next write."""
+    data_path = storage.get_data_path("AAPL", "eod_prices")
+    stale = data_path.parent / f".{data_path.name}.deadbeef.tmp"
+    fresh = data_path.parent / f".{data_path.name}.cafebabe.tmp"
+    stale.write_bytes(b"old")
+    fresh.write_bytes(b"new")
+    old_time = time.time() - 7200
+    os.utime(stale, (old_time, old_time))
+
+    storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+    assert not stale.exists()
+    assert fresh.exists()
+
+
+def test_lock_timeout_raises_provider_error(storage, sample_eod_df):
+    """Acquiring lock timeout raises ProviderError(INTERNAL_ERROR)."""
+    from filelock import Timeout
+
+    with patch("finance_downloader.core.storage.FileLock") as mock_lock_cls:
+        mock_lock_cls.return_value.__enter__.side_effect = Timeout("locked")
+        with pytest.raises(ProviderError) as exc_info:
+            storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+        assert exc_info.value.code == ErrorCode.INTERNAL_ERROR
