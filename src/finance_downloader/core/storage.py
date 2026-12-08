@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 import pandas as pd
@@ -32,8 +33,9 @@ _LOCK_TIMEOUT_SECONDS = 120
 _STALE_TMP_AGE_SECONDS = 3600
 _CONSISTENT_READ_RETRIES = 3
 _CONSISTENT_READ_SLEEP_SECONDS = 0.05
-_OFFSET_TIMESTAMP_RE = (
-    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?[+-]\d{2}:?\d{2}$"
+_ISO_NAIVE_RE = r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$"
+_ISO_OFFSET_RE = (
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$"
 )
 
 
@@ -53,19 +55,62 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _restore_offset_index(df: pd.DataFrame) -> pd.DataFrame:
-    """Parse a CSV index of offset timestamps that read_csv left as strings.
+def _extract_index_tz(df: pd.DataFrame) -> str | None:
+    """Return an IANA timezone name for a tz-aware DatetimeIndex, or None."""
+    if not isinstance(df.index, pd.DatetimeIndex) or df.index.tz is None:
+        return None
+    tz = df.index.tz
+    name = getattr(tz, "zone", None) or getattr(tz, "key", None) or str(tz)
+    try:
+        ZoneInfo(name)
+        return name
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return None
 
-    read_csv cannot rebuild a DatetimeIndex whose UTC offset changes across rows (a tz-aware
-    index spanning a DST change), so those values are parsed as UTC instead.
+
+def _parse_csv_index(df: pd.DataFrame, *, index_tz: str | None = None) -> pd.DataFrame:
+    """Parse ISO date/timestamp CSV indexes without warning on text indexes.
+
+    When offset timestamps are present and an IANA timezone name is recorded in metadata
+    (e.g. Europe/London, Australia/Sydney, America/New_York), convert back to that zone
+    so DST transitions and positive-UTC local dates round-trip losslessly.
     """
     if df.empty or isinstance(df.index, pd.DatetimeIndex):
         return df
+
     values = df.index.astype(str)
-    if not values.str.match(_OFFSET_TIMESTAMP_RE).all():
+    if values.str.match(_ISO_NAIVE_RE).all():
+        df = df.copy()
+        df.index = pd.DatetimeIndex(
+            pd.to_datetime(values, format="ISO8601"), name=df.index.name
+        )
         return df
-    df = df.copy()
-    df.index = pd.DatetimeIndex(pd.to_datetime(values, utc=True), name=df.index.name)
+
+    if values.str.match(_ISO_OFFSET_RE).all():
+        df = df.copy()
+        if index_tz:
+            try:
+                zone = ZoneInfo(index_tz)
+                utc_idx = pd.DatetimeIndex(
+                    pd.to_datetime(values, format="ISO8601", utc=True),
+                    name=df.index.name,
+                )
+                df.index = utc_idx.tz_convert(zone)
+                return df
+            except (ZoneInfoNotFoundError, KeyError, ValueError):
+                pass
+        try:
+            parsed = pd.to_datetime(values, format="ISO8601")
+            if isinstance(parsed, pd.DatetimeIndex):
+                df.index = parsed.rename(df.index.name)
+                return df
+        except ValueError:
+            pass
+        df.index = pd.DatetimeIndex(
+            pd.to_datetime(values, format="ISO8601", utc=True), name=df.index.name
+        )
+        return df
+
     return df
 
 
@@ -268,6 +313,7 @@ class DataStorage:
             "last_data_date": last_data_date,
             "row_count": len(df),
             "exclude_date": exclude_date,
+            "index_tz": _extract_index_tz(df),
             "package_version": __version__,
         }
         if meta_updates:
@@ -285,20 +331,37 @@ class DataStorage:
         logger.debug(f"Wrote {len(df)} rows to {data_path}")
         return data_path
 
-    def _read_from_bytes(self, raw: bytes) -> pd.DataFrame:
+    def _read_from_bytes(
+        self, raw: bytes, *, index_tz: str | None = None
+    ) -> pd.DataFrame:
         buf = io.BytesIO(raw)
         if self.storage_format == StorageFormat.PARQUET:
             df = pd.read_parquet(buf, engine="pyarrow")
         else:
-            df = _restore_offset_index(pd.read_csv(buf, index_col=0, parse_dates=True))
+            df = _parse_csv_index(pd.read_csv(buf, index_col=0), index_tz=index_tz)
         return _normalize_columns(df)
+
+    def _read_index_tz_for_data_path(self, data_path: Path) -> str | None:
+        if self.storage_format != StorageFormat.CSV:
+            return None
+        meta_path = data_path.with_name(f"{data_path.stem}.meta.json")
+        if not meta_path.exists():
+            return None
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                data = json.load(f)
+            tz = data.get("index_tz")
+            return tz if isinstance(tz, str) else None
+        except Exception:
+            return None
 
     def _read_unlocked(self, data_path: Path) -> pd.DataFrame:
         if not data_path.exists():
             return pd.DataFrame()
         try:
             raw = data_path.read_bytes()
-            return self._read_from_bytes(raw)
+            index_tz = self._read_index_tz_for_data_path(data_path)
+            return self._read_from_bytes(raw, index_tz=index_tz)
         except Exception as e:
             logger.error(f"Error reading {data_path}: {e}")
             return pd.DataFrame()
@@ -308,7 +371,8 @@ class DataStorage:
         if not data_path.exists():
             return pd.DataFrame()
         try:
-            return self._read_from_bytes(data_path.read_bytes())
+            index_tz = self._read_index_tz_for_data_path(data_path)
+            return self._read_from_bytes(data_path.read_bytes(), index_tz=index_tz)
         except Exception as exc:
             raise ProviderError(
                 ErrorCode.INTERNAL_ERROR,
@@ -317,6 +381,22 @@ class DataStorage:
                 "Repair or delete the file and re-run.",
                 retryable=False,
             ) from exc
+
+    def count_rows_in_window(
+        self,
+        symbol: str,
+        data_type: str,
+        subdir: str = "",
+        *,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> int:
+        """Count stored rows inside inclusive [start, end], raising ProviderError if unreadable."""
+        data_path = self.get_data_path(symbol, data_type, subdir)
+        existing = self._read_existing_for_write(data_path)
+        if existing.empty:
+            return 0
+        return int(window_mask(existing, start, end).sum())
 
     # ── Write ──────────────────────────────────────────────────────────
 
@@ -382,6 +462,10 @@ class DataStorage:
         """Replace all stored rows inside [start, end] with df, keeping rows outside the window."""
         with self._dataset_lock(symbol, data_type, subdir):
             filtered = _apply_exclude_date(_normalize_columns(df), exclude_date)
+            if (start is not None or end is not None) and isinstance(
+                filtered.index, pd.DatetimeIndex
+            ):
+                filtered = filtered[window_mask(filtered, start, end)]
             if filtered.empty:
                 logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping replace_range")
                 return self.get_data_path(symbol, data_type, subdir)
@@ -557,7 +641,7 @@ class DataStorage:
             try:
                 raw = data_path.read_bytes()
                 actual_hash = sha256_hash([raw])
-                df = self._read_from_bytes(raw)
+                df = self._read_from_bytes(raw, index_tz=meta.index_tz if meta else None)
             except Exception as e:
                 logger.error(f"Error reading {data_path}: {e}")
                 df = pd.DataFrame()

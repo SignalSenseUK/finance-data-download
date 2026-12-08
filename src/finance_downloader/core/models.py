@@ -170,6 +170,7 @@ class DownloadMetadata(BaseModel):
     fetch_start: date | None = None
     fetch_end: date | None = None
     exclude_date: date | None = None
+    index_tz: str | None = None
     package_version: str | None = None
 
     @field_validator("last_downloaded", "last_checked", mode="after")

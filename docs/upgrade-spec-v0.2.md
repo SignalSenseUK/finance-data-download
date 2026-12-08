@@ -255,7 +255,7 @@ The message MUST already be redacted when the exception is constructed. `utils/h
 - Remove `.<filename>.*.tmp` files older than one hour on the next write to the same dataset.
 - Filename sanitizing MUST also replace `:` with `_` (needed for CFTC symbols). No existing provider uses `:` in symbols, so existing filenames are unchanged.
 - Empty DataFrames are never written. `upsert` of an empty frame is a no-op; `replace_range` of an empty frame is prevented by the runner (§3.2).
-- `last_downloaded` and `last_checked` come from an injectable clock: `DataStorage(..., clock=...)`, defaulting to the system UTC clock (`utils/clock.system_clock`). The runner passes its own clock (§3.2) to the storage it creates, so one fixed clock drives both in tests. A naive value returned by a clock is treated as UTC.
+- `last_downloaded` and `last_checked` come from an injectable clock: `DataStorage(..., clock=...)`, defaulting to the system UTC clock (`utils/clock.system_clock`). The runner passes its own clock (§3.3) to the storage it creates, so one fixed clock drives both in tests. A naive value returned by a clock is treated as UTC.
 
 ---
 

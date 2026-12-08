@@ -831,6 +831,37 @@ def test_unreadable_stored_file_fails_symbol_without_overwriting(tmp_path):
     assert data_path.read_bytes() == b"not a parquet file"
 
 
+def test_unreadable_stored_file_fails_unwindowed_full_unless_allow_shrink(tmp_path):
+    """Unwindowed FULL refuses to overwrite a damaged file unless allow_shrink=True."""
+    runner, prov = _make_runner(tmp_path, clock=_fixed_clock(2024, 2, 1, 23, 0))
+    job = DownloadJob(
+        name="full_unwindowed",
+        provider="scripted",
+        data_type=DataType.EOD_PRICES,
+        symbols=["GLD"],
+        refresh_mode=RefreshMode.FULL,
+    )
+    prov.responses = [_price_df(pd.date_range("2024-01-02", periods=20, freq="B"), [1.0] * 20)]
+    assert runner.run_job(job).all_succeeded
+
+    data_path = runner.storage.get_data_path("GLD", "eod_prices")
+    data_path.write_bytes(b"corrupt")
+
+    # allow_shrink=False: refuses to overwrite damaged file
+    prov.responses = [_price_df(["2024-01-30"], [2.0])]
+    res = runner.run_job(job)
+    assert not res.all_succeeded
+    assert res.results[0].error_code == ErrorCode.INTERNAL_ERROR
+    assert data_path.read_bytes() == b"corrupt"
+
+    # allow_shrink=True: explicit full replace can repair the file
+    repair_job = job.model_copy(update={"allow_shrink": True})
+    prov.responses = [_price_df(["2024-01-30"], [2.0])]
+    res_repair = runner.run_job(repair_job)
+    assert res_repair.all_succeeded
+    assert len(runner.storage.read("GLD", "eod_prices")) == 1
+
+
 def test_run_adhoc_without_overlap_days_uses_job_default(tmp_path):
     """run_adhoc(overlap_days=None) leaves DownloadJob's default in place."""
     runner, prov = _make_runner(tmp_path, clock=_fixed_clock(2024, 2, 1, 23, 0))

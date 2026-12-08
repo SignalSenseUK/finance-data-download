@@ -22,6 +22,10 @@ def _redacted_exception(exc: BaseException, seen: dict[int, BaseException]) -> B
     stand_in = type(original.__name__, (Exception,), {"__module__": original.__module__})
     stand_in.__qualname__ = original.__qualname__
     copy = stand_in(redact(str(exc))).with_traceback(exc.__traceback__)
+    notes = getattr(exc, "__notes__", None)
+    if notes:
+        for note in notes:
+            copy.add_note(redact(str(note)))
     seen[id(exc)] = copy
     if exc.__cause__ is not None:
         copy.__cause__ = _redacted_exception(exc.__cause__, seen)

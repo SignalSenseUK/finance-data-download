@@ -510,12 +510,98 @@ def test_csv_tz_index_spanning_dst_round_trips_and_merges(csv_storage):
 
 
 def test_csv_text_index_is_left_unparsed(csv_storage):
-    """Text indexes that are not offset timestamps are not coerced into timestamps."""
+    """Text indexes that are not offset timestamps are not coerced and emit no warnings."""
+    import warnings
+
     df = pd.DataFrame({"value": [1.0, 2.0]}, index=pd.Index(["10-K", "10-Q"], name="form"))
     csv_storage.write(df, "AAPL", "filings", "sec_edgar")
-    back = csv_storage.read("AAPL", "filings")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        back = csv_storage.read("AAPL", "filings")
+    assert not caught
     assert not isinstance(back.index, pd.DatetimeIndex)
     assert list(back.index) == ["10-K", "10-Q"]
+
+
+@pytest.mark.parametrize(
+    ("tz_name", "timestamps", "expected_dates"),
+    [
+        (
+            "Europe/London",
+            ["2024-03-28 00:00", "2024-04-02 00:00"],
+            [date(2024, 3, 28), date(2024, 4, 2)],
+        ),
+        (
+            "Europe/Berlin",
+            ["2024-03-28 00:00", "2024-04-02 00:00"],
+            [date(2024, 3, 28), date(2024, 4, 2)],
+        ),
+        (
+            "Australia/Sydney",
+            ["2024-04-05 00:00", "2024-04-08 00:00"],
+            [date(2024, 4, 5), date(2024, 4, 8)],
+        ),
+    ],
+)
+def test_csv_positive_utc_yfinance_dst_preserves_local_dates(
+    csv_storage, tz_name, timestamps, expected_dates
+):
+    """Non-US yfinance midnight timestamps spanning DST keep exact local dates in CSV."""
+    idx = pd.DatetimeIndex(timestamps).tz_localize(tz_name).rename("date")
+    df = pd.DataFrame({"close": [100.0, 101.0]}, index=idx)
+    csv_storage.upsert(df, "NONUS", "eod_prices", "yahoo")
+
+    meta = csv_storage.read_meta("NONUS", "eod_prices")
+    assert meta is not None
+    assert meta.index_tz == tz_name
+    assert meta.last_data_date == expected_dates[-1]
+
+    back = csv_storage.read("NONUS", "eod_prices")
+    assert isinstance(back.index, pd.DatetimeIndex)
+    assert str(back.index.tz) == tz_name
+    assert list(back.index.date) == expected_dates
+
+    back_consistent, _ = csv_storage.read_consistent("NONUS", "eod_prices")
+    assert list(back_consistent.index.date) == expected_dates
+
+
+def test_csv_positive_utc_winter_then_summer_upsert_preserves_dates(csv_storage):
+    """Writing winter-only Europe/Berlin rows then upserting summer rows keeps exact dates."""
+    winter = pd.DataFrame(
+        {"close": [150.0]},
+        index=pd.DatetimeIndex(["2024-03-28 00:00"]).tz_localize("Europe/Berlin").rename("date"),
+    )
+    csv_storage.upsert(winter, "SAP.DE", "eod_prices", "yahoo")
+
+    summer = pd.DataFrame(
+        {"close": [155.0]},
+        index=pd.DatetimeIndex(["2024-04-02 00:00"]).tz_localize("Europe/Berlin").rename("date"),
+    )
+    csv_storage.upsert(summer, "SAP.DE", "eod_prices", "yahoo")
+
+    merged = csv_storage.read("SAP.DE", "eod_prices")
+    assert list(merged.index.date) == [date(2024, 3, 28), date(2024, 4, 2)]
+    assert list(merged["close"]) == [150.0, 155.0]
+    meta = csv_storage.read_meta("SAP.DE", "eod_prices")
+    assert meta is not None
+    assert meta.last_data_date == date(2024, 4, 2)
+
+
+def test_direct_replace_range_clips_incoming_rows_outside_window(storage):
+    """Direct replace_range callers cannot create duplicates from out-of-window rows."""
+    four_days = pd.DatetimeIndex(
+        ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"], name="date"
+    )
+    storage.write(pd.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, index=four_days), "A", "eod", "p")
+
+    incoming = pd.DataFrame({"close": [9.0, 9.0, 9.0, 9.0]}, index=four_days)
+    storage.replace_range(
+        incoming, "A", "eod", "p", start=date(2024, 1, 3), end=date(2024, 1, 4)
+    )
+
+    stored = storage.read("A", "eod")
+    assert not stored.index.duplicated().any()
+    assert list(stored["close"]) == [1.0, 9.0, 9.0, 4.0]
 
 
 def test_csv_files_are_opened_with_explicit_utf8(csv_storage, monkeypatch):

@@ -42,7 +42,7 @@ class TestRedaction:
         assert "fmt=json" in redacted
 
     def test_redact_registered_secret(self):
-        secret = "***************************"
+        secret = "DUMMY_BEARER_TOKEN_XYZ_987654"
         http.register_secret(secret)
         msg = f"Failed request with header Bearer {secret} to endpoint"
         redacted = http.redact(msg)
@@ -128,6 +128,16 @@ class TestHttpGetClassification:
             http.get(session, "https://api.example.com/eod")
 
         assert exc_info.value.retry_after == 180.0
+
+    @pytest.mark.parametrize("bad_header", ["nan", "NaN", "inf", "-inf"])
+    def test_429_non_finite_retry_after_ignored(self, bad_header):
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value = _mock_response(429, headers={"Retry-After": bad_header})
+
+        with pytest.raises(ProviderError) as exc_info:
+            http.get(session, "https://api.example.com/eod")
+
+        assert exc_info.value.retry_after is None
 
     @pytest.mark.parametrize("status", [500, 502, 503, 504])
     def test_5xx_retryable_provider_http(self, status):
@@ -294,7 +304,9 @@ class TestSecretHandling:
             try:
                 raise requests.ConnectionError(f"url: /eod?api_token={params['api_token']}")
             except requests.ConnectionError as exc:
-                raise ValueError(f"wrapped failure for {params['api_token']}") from exc
+                err = ValueError(f"wrapped failure for {params['api_token']}")
+                err.add_note(f"note with {params['api_token']} and context")
+                raise err from exc
 
         try:
             failing_call({"api_token": secret})
@@ -306,6 +318,7 @@ class TestSecretHandling:
         assert "download crashed" in written
         assert "ValueError" in written
         assert "ConnectionError" in written
+        assert "note with ***" in written
         assert secret not in written
 
     def test_extra_values_are_redacted(self):

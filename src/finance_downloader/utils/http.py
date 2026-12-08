@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email.utils
+import math
 import re
 import threading
 from datetime import datetime, timezone
@@ -62,7 +63,10 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         return None
     stripped = header_value.strip()
     try:
-        return max(0.0, float(stripped))
+        seconds = float(stripped)
+        if not math.isfinite(seconds):
+            return None
+        return max(0.0, seconds)
     except ValueError:
         pass
     try:

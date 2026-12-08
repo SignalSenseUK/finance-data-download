@@ -370,10 +370,13 @@ class DownloadRunner:
                 win_end = base_end if is_datetime_index else None
 
                 if has_local and not job.allow_shrink:
-                    existing = self.storage.read(
-                        symbol, job.data_type.value, job.output_subdir
+                    existing_count = self.storage.count_rows_in_window(
+                        symbol,
+                        job.data_type.value,
+                        job.output_subdir,
+                        start=win_start,
+                        end=win_end,
                     )
-                    existing_count = int(window_mask(existing, win_start, win_end).sum())
                     if existing_count > 0 and rows_new < 0.5 * existing_count:
                         msg = (
                             f"Shrink guard refused replace for '{symbol}': "
