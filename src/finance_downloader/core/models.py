@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
 from datetime import date, datetime, time, timezone
 from enum import Enum
 from pathlib import Path
@@ -140,9 +141,21 @@ class AppConfig(BaseModel):
     jobs: list[DownloadJob] = Field(default_factory=list)
 
 
+CURRENT_SCHEMA_VERSION = 2
+
+
+def sha256_hash(chunks: Iterable[bytes]) -> str:
+    """Return the "sha256:<hex>" digest format stored in metadata sidecars."""
+    sha256 = hashlib.sha256()
+    for chunk in chunks:
+        sha256.update(chunk)
+    return f"sha256:{sha256.hexdigest()}"
+
+
 class DownloadMetadata(BaseModel):
     """Metadata sidecar for a downloaded data file."""
 
+    # 1 so v0.1 sidecars (which lack the field) parse; writers set CURRENT_SCHEMA_VERSION.
     schema_version: int = 1
     provider: str
     symbol: str
@@ -171,11 +184,8 @@ class DownloadMetadata(BaseModel):
 
     def compute_file_hash(self, filepath: Path) -> str:
         """Compute SHA-256 hash of a file."""
-        sha256 = hashlib.sha256()
         with open(filepath, "rb") as f:
-            for chunk in iter(lambda: f.read(8192), b""):
-                sha256.update(chunk)
-        self.file_hash = f"sha256:{sha256.hexdigest()}"
+            self.file_hash = sha256_hash(iter(lambda: f.read(8192), b""))
         return self.file_hash
 
 

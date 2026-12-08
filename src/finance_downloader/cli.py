@@ -175,8 +175,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument(
         "--overlap-days",
         type=int,
-        default=14,
-        help="Calendar days to overlap in rolling_overlap mode (default: 14)",
+        default=None,
+        help="Calendar days to overlap in rolling_overlap mode (default: the job default)",
     )
     p_fetch.add_argument("--log-level", default="INFO")
 

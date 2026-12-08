@@ -42,7 +42,7 @@ class TestRedaction:
         assert "fmt=json" in redacted
 
     def test_redact_registered_secret(self):
-        secret = "SUPER_SECRET_KEY_XYZ_987654"
+        secret = "***************************"
         http.register_secret(secret)
         msg = f"Failed request with header Bearer {secret} to endpoint"
         redacted = http.redact(msg)
@@ -119,14 +119,15 @@ class TestHttpGetClassification:
         assert err.retry_after == 12.0
         assert "mysecret" not in str(err)
 
-    def test_429_retry_after_capped_at_60s(self):
+    def test_429_retry_after_parsed_uncapped(self):
+        """The header value is kept as sent; the retry wait applies the 60 s cap."""
         session = MagicMock(spec=requests.Session)
         session.get.return_value = _mock_response(429, headers={"Retry-After": "180"})
 
         with pytest.raises(ProviderError) as exc_info:
             http.get(session, "https://api.example.com/eod")
 
-        assert exc_info.value.retry_after == 60.0
+        assert exc_info.value.retry_after == 180.0
 
     @pytest.mark.parametrize("status", [500, 502, 503, 504])
     def test_5xx_retryable_provider_http(self, status):
@@ -242,9 +243,7 @@ class TestProviderRetry:
         assert len(sleeps) == 2
 
     def test_wait_honours_retry_after_up_to_60s(self):
-        waiter = http._WaitRetryAfterOrExponential(
-            multiplier=1, min_wait=1, max_wait=10, max_retry_after=60.0
-        )
+        waiter = http._WaitRetryAfterOrExponential()
         state = MagicMock(spec=RetryCallState)
         state.outcome = MagicMock()
         state.outcome.exception.return_value = ProviderError(
@@ -255,4 +254,100 @@ class TestProviderRetry:
         state.outcome.exception.return_value = ProviderError(
             ErrorCode.RATE_LIMITED, "429", status=429, retryable=True, retry_after=120.0
         )
-        assert waiter(state) == 60.0
+        assert waiter(state) == http.MAX_RETRY_AFTER_SECONDS == 60.0
+
+
+class TestSecretHandling:
+    def test_classified_errors_do_not_chain_the_raw_exception(self):
+        """The raw requests exception (with the full URL) is not kept as cause or context."""
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = requests.ConnectionError(
+            "Max retries exceeded with url: /eod?api_token=CHAINED_SECRET_99"
+        )
+        with pytest.raises(ProviderError) as exc_info:
+            http.get(session, "https://api.example.com/eod")
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__suppress_context__ is True
+        assert "ConnectionError" in str(err)
+        assert "CHAINED_SECRET_99" not in str(err)
+
+    def test_short_secrets_are_not_registered(self):
+        """Values shorter than MIN_SECRET_LENGTH would corrupt ordinary words."""
+        http.register_secret("demo")
+        http.register_secret("  ab  ")
+        text = "Failed to establish a demo connection"
+        assert http.redact(text) == text
+
+    def test_registered_secret_is_stripped(self):
+        http.register_secret("  PADDED_SECRET_777  ")
+        assert http.redact("key is PADDED_SECRET_777 here") == "key is *** here"
+
+    def test_logged_exception_chain_and_locals_are_redacted(self, tmp_path):
+        """Tracebacks written by setup_logging sinks contain neither secrets nor local values."""
+        secret = "TRACEBACK_SECRET_314159"
+        http.register_secret(secret)
+        log_file = tmp_path / "run.log"
+        setup_logging(level="INFO", log_file=str(log_file))
+
+        def failing_call(params):
+            try:
+                raise requests.ConnectionError(f"url: /eod?api_token={params['api_token']}")
+            except requests.ConnectionError as exc:
+                raise ValueError(f"wrapped failure for {params['api_token']}") from exc
+
+        try:
+            failing_call({"api_token": secret})
+        except ValueError:
+            logger.exception("download crashed")
+        logger.remove()
+
+        written = log_file.read_text(encoding="utf-8")
+        assert "download crashed" in written
+        assert "ValueError" in written
+        assert "ConnectionError" in written
+        assert secret not in written
+
+    def test_extra_values_are_redacted(self):
+        secret = "EXTRA_SECRET_271828"
+        http.register_secret(secret)
+        setup_logging(level="INFO")
+        captured: list[str] = []
+        sink_id = logger.add(
+            lambda msg: captured.append(str(msg)), level="INFO", format="{message} {extra[url]}"
+        )
+        try:
+            logger.bind(url=f"https://api.example.com/eod?token={secret}").info("calling")
+        finally:
+            logger.remove(sink_id)
+        assert len(captured) == 1
+        assert secret not in captured[0]
+        assert "token=***" in captured[0]
+
+
+class TestBodyReadErrors:
+    def test_chunked_encoding_error_is_retryable_timeout(self):
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = requests.exceptions.ChunkedEncodingError("IncompleteRead")
+        attempts = 0
+
+        @http.provider_retry
+        def fetch():
+            nonlocal attempts
+            attempts += 1
+            return http.get(session, "https://api.example.com/eod")
+
+        fetch.retry.sleep = lambda _: None  # type: ignore[attr-defined]
+        with pytest.raises(ProviderError) as exc_info:
+            fetch()
+        assert exc_info.value.code == ErrorCode.PROVIDER_TIMEOUT
+        assert exc_info.value.retryable is True
+        assert attempts == 3
+
+    def test_content_decoding_error_is_parse_error(self):
+        session = MagicMock(spec=requests.Session)
+        session.get.side_effect = requests.exceptions.ContentDecodingError("bad gzip")
+        with pytest.raises(ProviderError) as exc_info:
+            http.get(session, "https://api.example.com/eod")
+        assert exc_info.value.code == ErrorCode.PARSE_ERROR
+        assert exc_info.value.retryable is False

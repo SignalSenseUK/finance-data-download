@@ -15,6 +15,11 @@ from tenacity.wait import wait_base, wait_exponential
 from finance_downloader.core.errors import ProviderError
 from finance_downloader.core.models import ErrorCode
 
+# Shorter values would be replaced inside ordinary words; key-like query params are still
+# redacted by name regardless of length.
+MIN_SECRET_LENGTH = 8
+MAX_RETRY_AFTER_SECONDS = 60.0
+
 _SECRETS_LOCK = threading.Lock()
 _SECRETS: set[str] = set()
 
@@ -26,7 +31,8 @@ _SENSITIVE_PARAM_RE = re.compile(
 
 def register_secret(value: str) -> None:
     """Register a secret value to be redacted from logs and error messages."""
-    if not value or not value.strip():
+    value = (value or "").strip()
+    if len(value) < MIN_SECRET_LENGTH:
         return
     with _SECRETS_LOCK:
         _SECRETS.add(value)
@@ -50,22 +56,20 @@ def redact_url(url: str) -> str:
     return redact(url)
 
 
-def _parse_retry_after(header_value: str | None, max_seconds: float = 60.0) -> float | None:
-    """Parse an HTTP Retry-After header (seconds or HTTP-date), capped at max_seconds."""
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into non-negative seconds."""
     if not header_value:
         return None
     stripped = header_value.strip()
     try:
-        seconds = float(stripped)
-        return max(0.0, min(seconds, max_seconds))
+        return max(0.0, float(stripped))
     except ValueError:
         pass
     try:
         dt = email.utils.parsedate_to_datetime(stripped)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        delta = (dt - datetime.now(timezone.utc)).total_seconds()
-        return max(0.0, min(delta, max_seconds))
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
     except (TypeError, ValueError):
         return None
 
@@ -83,20 +87,35 @@ def get(
     getter = session.get if session is not None else requests.get
     safe_url = redact_url(url)
 
+    # Raised "from None": the requests exception text holds the full URL including key
+    # params, and a chained cause is printed verbatim in any traceback.
     try:
         resp = getter(url, params=params, headers=headers, timeout=timeout)
-    except (requests.Timeout, requests.ConnectionError) as exc:
+    except (
+        requests.Timeout,
+        requests.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+    ) as exc:
         raise ProviderError(
             ErrorCode.PROVIDER_TIMEOUT,
-            redact(f"Request to {safe_url} timed out or failed to connect: {exc}"),
+            redact(
+                f"Request to {safe_url} timed out or the connection failed "
+                f"({type(exc).__name__}: {exc})"
+            ),
             retryable=True,
-        ) from exc
+        ) from None
+    except requests.exceptions.ContentDecodingError as exc:
+        raise ProviderError(
+            ErrorCode.PARSE_ERROR,
+            redact(f"Could not decode response body from {safe_url} ({type(exc).__name__}: {exc})"),
+            retryable=False,
+        ) from None
     except requests.RequestException as exc:
         raise ProviderError(
             ErrorCode.PROVIDER_HTTP,
-            redact(f"HTTP request to {safe_url} failed: {exc}"),
+            redact(f"HTTP request to {safe_url} failed ({type(exc).__name__}: {exc})"),
             retryable=False,
-        ) from exc
+        ) from None
 
     status = resp.status_code
     if status < 400:
@@ -151,31 +170,23 @@ def _is_retryable_provider_error(exc: BaseException) -> bool:
 
 
 class _WaitRetryAfterOrExponential(wait_base):
-    """Honour ProviderError.retry_after (capped at 60s) when present, else exponential backoff."""
+    """Honour ProviderError.retry_after (capped) when present, else exponential 1-10 s."""
 
-    def __init__(
-        self,
-        *,
-        multiplier: float = 1,
-        min_wait: float = 1,
-        max_wait: float = 10,
-        max_retry_after: float = 60.0,
-    ) -> None:
-        self._exp = wait_exponential(multiplier=multiplier, min=min_wait, max=max_wait)
-        self._max_retry_after = max_retry_after
+    def __init__(self) -> None:
+        self._exp = wait_exponential(multiplier=1, min=1, max=10)
 
     def __call__(self, retry_state: RetryCallState) -> float:
         outcome = retry_state.outcome
         if outcome is not None:
             exc = outcome.exception()
             if isinstance(exc, ProviderError) and exc.retry_after is not None:
-                return max(0.0, min(exc.retry_after, self._max_retry_after))
+                return max(0.0, min(exc.retry_after, MAX_RETRY_AFTER_SECONDS))
         return self._exp(retry_state)
 
 
 provider_retry = retry(
     stop=stop_after_attempt(3),
-    wait=_WaitRetryAfterOrExponential(multiplier=1, min_wait=1, max_wait=10, max_retry_after=60.0),
+    wait=_WaitRetryAfterOrExponential(),
     retry=retry_if_exception(_is_retryable_provider_error),
     reraise=True,
 )

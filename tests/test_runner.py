@@ -751,3 +751,93 @@ def test_runner_error_classification_redaction_and_group_isolation(tmp_path):
     # Other provider group was completely unaffected
     assert results[1].job_name == "good_job"
     assert results[1].all_succeeded
+
+
+# ── Regression tests: FULL window clipping, unreadable stored file ──
+
+
+def test_full_clips_fetched_rows_outside_window(tmp_path):
+    """Rows the provider returns outside [S, E] are dropped, so no duplicate dates are stored."""
+    runner, prov = _make_runner(tmp_path, clock=_fixed_clock(2024, 2, 1, 23, 0))
+    seed = DownloadJob(
+        name="seed",
+        provider="scripted",
+        data_type=DataType.EOD_PRICES,
+        symbols=["AV"],
+        refresh_mode=RefreshMode.FULL,
+    )
+    four_days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+    prov.responses = [_price_df(four_days, [1.0, 2.0, 3.0, 4.0])]
+    assert runner.run_job(seed).all_succeeded
+
+    windowed = seed.model_copy(
+        update={"start_date": date(2024, 1, 3), "end_date": date(2024, 1, 4)}
+    )
+    # Provider ignores the window (as Alpha Vantage ignores end_date) and returns every row
+    prov.responses = [_price_df(four_days, [9.0, 9.0, 9.0, 9.0])]
+    res = runner.run_job(windowed)
+    assert res.all_succeeded
+    assert res.results[0].rows_downloaded == 2
+
+    stored = runner.storage.read("AV", "eod_prices")
+    assert not stored.index.duplicated().any()
+    assert list(stored["close"]) == [1.0, 9.0, 9.0, 4.0]
+    assert res.results[0].rows_total == 4
+
+
+def test_full_shrink_guard_counts_only_rows_inside_window(tmp_path):
+    """Out-of-window rows cannot hide a shrinking in-window fetch from the shrink guard."""
+    runner, prov = _make_runner(tmp_path, clock=_fixed_clock(2024, 3, 1, 23, 0))
+    job = DownloadJob(
+        name="full",
+        provider="scripted",
+        data_type=DataType.EOD_PRICES,
+        symbols=["SPY"],
+        start_date=date(2024, 1, 15),
+        refresh_mode=RefreshMode.FULL,
+    )
+    stored_dates = pd.date_range("2024-01-15", periods=10, freq="B")
+    prov.responses = [_price_df(stored_dates, [100.0] * 10)]
+    assert runner.run_job(job).all_succeeded
+
+    # 3 rows inside the window plus 8 rows before S: 11 fetched, but only 3 of 10 in window
+    before_start = pd.date_range("2024-01-01", periods=8, freq="D")
+    fetched = _price_df(list(before_start) + list(stored_dates[:3]), [5.0] * 11)
+    prov.responses = [fetched]
+    res = runner.run_job(job)
+    assert res.results[0].error_code == ErrorCode.REPLACE_GUARD
+    assert len(runner.storage.read("SPY", "eod_prices")) == 10
+
+
+def test_unreadable_stored_file_fails_symbol_without_overwriting(tmp_path):
+    """A damaged dataset yields a failed result and the file is left for repair."""
+    runner, prov = _make_runner(tmp_path, clock=_fixed_clock(2024, 2, 1, 23, 0))
+    job = DownloadJob(
+        name="roll",
+        provider="scripted",
+        data_type=DataType.EOD_PRICES,
+        symbols=["GLD"],
+        refresh_mode=RefreshMode.ROLLING_OVERLAP,
+    )
+    prov.responses = [_price_df(pd.date_range("2024-01-02", periods=20, freq="B"), [1.0] * 20)]
+    assert runner.run_job(job).all_succeeded
+
+    data_path = runner.storage.get_data_path("GLD", "eod_prices")
+    data_path.write_bytes(b"not a parquet file")
+    prov.responses = [_price_df(["2024-01-30"], [2.0])]
+    res = runner.run_job(job)
+    assert not res.all_succeeded
+    assert res.results[0].error_code == ErrorCode.INTERNAL_ERROR
+    assert data_path.read_bytes() == b"not a parquet file"
+
+
+def test_run_adhoc_without_overlap_days_uses_job_default(tmp_path):
+    """run_adhoc(overlap_days=None) leaves DownloadJob's default in place."""
+    runner, prov = _make_runner(tmp_path, clock=_fixed_clock(2024, 2, 1, 23, 0))
+    prov.responses = [_price_df(["2024-01-02"], [1.0])]
+    runner.run_adhoc("scripted", "eod_prices", ["AAPL"])
+    assert prov.calls[0][0].overlap_days == DownloadJob.model_fields["overlap_days"].default
+
+    prov.responses = [_price_df(["2024-01-03"], [2.0])]
+    runner.run_adhoc("scripted", "eod_prices", ["MSFT"], overlap_days=30)
+    assert prov.calls[1][0].overlap_days == 30

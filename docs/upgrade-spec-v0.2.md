@@ -190,29 +190,29 @@ class ProviderError(Exception):
     retryable: bool
 ```
 
-The message MUST already be redacted when the exception is constructed.
+The message MUST already be redacted when the exception is constructed. `utils/http.get` MUST raise it `from None`, so the original `requests` exception (whose text and traceback may contain the unredacted URL) is not chained; the message names the original exception type instead.
 
 **`utils/http.py` (new):**
 
-- `register_secret(value: str) -> None`: adds a value to a process-wide set of secrets. `BaseProvider.__init__` MUST register its API key when one is loaded.
+- `register_secret(value: str) -> None`: adds a value (stripped of surrounding whitespace) to a process-wide set of secrets. Values shorter than 8 characters are ignored, so a short or placeholder key cannot cause ordinary text to be masked. `BaseProvider.__init__` MUST register its API key when one is loaded.
 - `redact(text: str) -> str`: replaces every registered secret with `***`, and the value of any `api_token`, `token`, `apikey`, `api_key` or `key` query parameter with `***`.
 - `redact_url(url: str) -> str`: `redact` applied to a URL.
 - `get(session, url, *, params, headers=None, timeout=30, not_found=ErrorCode.SYMBOL_UNKNOWN) -> requests.Response`: performs the request and raises a classified `ProviderError` on failure, using the table below.
-- `provider_retry`: a `tenacity.retry` decorator: 3 attempts, exponential wait 1–10 s, retries only when `ProviderError.retryable` is `True`, re-raises the last error. On `429` it honours `Retry-After` up to 60 s.
+- `provider_retry`: a `tenacity.retry` decorator: 3 attempts, exponential wait 1–10 s, retries only when `ProviderError.retryable` is `True`, re-raises the last error. On `429` it honours `Retry-After` (seconds or HTTP date); the wait is capped at 60 s in one place, the wait strategy, not in the header parser.
 
 | Condition | `ErrorCode` | Retry |
 |---|---|---|
-| `requests.Timeout`, `requests.ConnectionError` | `PROVIDER_TIMEOUT` | yes |
+| `requests.Timeout`, `requests.ConnectionError`, `requests.exceptions.ChunkedEncodingError` (body cut off mid-read) | `PROVIDER_TIMEOUT` | yes |
 | HTTP 429 | `RATE_LIMITED` | yes |
 | HTTP 5xx | `PROVIDER_HTTP` | yes |
 | HTTP 401, 403 | `PROVIDER_AUTH` | no |
 | HTTP 404 | the call's `not_found` code (`SYMBOL_UNKNOWN` by default, `PROVIDER_HTTP` for non-symbol endpoints) | no |
 | other HTTP 4xx | `PROVIDER_HTTP` | no |
-| JSON/CSV decode error, missing required column | `PARSE_ERROR` | no |
+| JSON/CSV decode error, `requests.exceptions.ContentDecodingError`, missing required column | `PARSE_ERROR` | no |
 
 **Runner:** `_download_symbol` MUST catch `ProviderError` and return `DownloadResult(success=False, error_code=e.code, error=str(e))`. Any other exception becomes `INTERNAL_ERROR` with `error=redact(str(e))`.
 
-**Logging:** `utils/logging.setup_logging` MUST install a loguru `patcher` that applies `redact()` to every record's message, as a backstop for log lines this spec does not anticipate.
+**Logging:** `utils/logging.setup_logging` MUST install a loguru `patcher` that applies `redact()` to every record's message, to string values in `extra`, and to the text of an attached exception and its `__cause__`/`__context__` chain (by substituting redacted copies, never mutating the original exception), as a backstop for log lines this spec does not anticipate. Both the stderr and file sinks MUST be added with `diagnose=False`, because loguru's diagnose mode prints local variable values (which can include keys and URLs) in tracebacks.
 
 **Scope:** `eodhd`, `fred`, `finnhub`, `alpha_vantage`, `cftc` and `treasury` MUST use `utils/http.get` and `provider_retry`. `yahoo`, `databento` and `sec_edgar` keep their current retry decorators in v0.2.0 (they use client libraries or carry no secret). The runner and logging redaction still cover them.
 
@@ -255,7 +255,7 @@ The message MUST already be redacted when the exception is constructed.
 - Remove `.<filename>.*.tmp` files older than one hour on the next write to the same dataset.
 - Filename sanitizing MUST also replace `:` with `_` (needed for CFTC symbols). No existing provider uses `:` in symbols, so existing filenames are unchanged.
 - Empty DataFrames are never written. `upsert` of an empty frame is a no-op; `replace_range` of an empty frame is prevented by the runner (§3.2).
-- `last_downloaded` and `last_checked` come from `datetime.now(timezone.utc)`.
+- `last_downloaded` and `last_checked` come from an injectable clock: `DataStorage(..., clock=...)`, defaulting to the system UTC clock (`utils/clock.system_clock`). The runner passes its own clock (§3.2) to the storage it creates, so one fixed clock drives both in tests. A naive value returned by a clock is treated as UTC.
 
 ---
 

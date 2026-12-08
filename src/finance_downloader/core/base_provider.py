@@ -61,7 +61,9 @@ class BaseProvider(ABC):
 
         Args:
             job: The download job specification (contains symbols, data_type, dates, etc.)
-            start_override: If set, override job.start_date (used for incremental updates).
+            start_override: If set, the start of the fetch window computed by the runner.
+                It is passed on initial, incremental, rolling-overlap and full fetches and
+                takes precedence over job.start_date.
 
         Returns:
             A pandas DataFrame with the downloaded data.

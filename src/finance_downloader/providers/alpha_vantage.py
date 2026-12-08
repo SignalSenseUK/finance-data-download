@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import requests
@@ -14,6 +14,8 @@ from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
 from finance_downloader.utils.rate_limiter import RateLimiter
 
 BASE_URL = "https://www.alphavantage.co/query"
+# "compact" returns the latest 100 trading days (~140 calendar days); stay well inside it.
+COMPACT_MAX_CALENDAR_DAYS = 100
 
 
 class AlphaVantageProvider(BaseProvider):
@@ -68,8 +70,12 @@ class AlphaVantageProvider(BaseProvider):
         """Download daily stock prices (full history or compact)."""
         start = start_override or job.start_date
 
-        # Use compact (100 days) for incremental, full for initial
-        outputsize = "compact" if start_override else "full"
+        # The runner passes the window start on every fetch, including initial and full
+        # refreshes, so choose by distance rather than by whether start_override is set.
+        compact_ok = start is not None and start >= date.today() - timedelta(
+            days=COMPACT_MAX_CALENDAR_DAYS
+        )
+        outputsize = "compact" if compact_ok else "full"
 
         data = self._get({
             "function": "TIME_SERIES_DAILY_ADJUSTED",

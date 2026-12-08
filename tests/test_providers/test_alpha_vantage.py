@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -109,3 +109,22 @@ def test_download_economic(mock_get, alpha_vantage):
 def test_get_last_available_date_returns_none(alpha_vantage):
     """Alpha Vantage returns None (relies on metadata sidecar)."""
     assert alpha_vantage.get_last_available_date("AAPL", DataType.EOD_PRICES) is None
+
+
+@pytest.mark.parametrize(
+    ("days_back", "expected"),
+    [(None, "full"), (800, "full"), (101, "full"), (100, "compact"), (14, "compact")],
+)
+@patch.object(AlphaVantageProvider, "_get")
+def test_eod_outputsize_follows_start_distance(mock_get, alpha_vantage, days_back, expected):
+    """compact (last ~100 bars) is used only when the requested start is recent."""
+    mock_get.return_value = {"Time Series (Daily)": {}}
+    job = DownloadJob(
+        name="test",
+        provider="alpha_vantage",
+        data_type=DataType.EOD_PRICES,
+        symbols=["AAPL"],
+    )
+    start = None if days_back is None else date.today() - timedelta(days=days_back)
+    alpha_vantage.download(job, start_override=start)
+    assert mock_get.call_args.args[0]["outputsize"] == expected

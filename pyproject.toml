@@ -48,3 +48,6 @@ select = ["E", "F", "I", "W"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "integration: calls live provider APIs; skipped unless run with -m integration",
+]

@@ -14,8 +14,14 @@ import pytest
 
 from finance_downloader import __version__
 from finance_downloader.core.errors import ProviderError
-from finance_downloader.core.models import DownloadMetadata, ErrorCode, StorageFormat
-from finance_downloader.core.storage import DataStorage
+from finance_downloader.core.models import (
+    CURRENT_SCHEMA_VERSION,
+    DownloadMetadata,
+    ErrorCode,
+    StorageFormat,
+    sha256_hash,
+)
+from finance_downloader.core.storage import DataStorage, window_mask
 
 
 def test_write_and_read_parquet(storage, sample_eod_df):
@@ -417,3 +423,140 @@ def test_lock_timeout_raises_provider_error(storage, sample_eod_df):
         with pytest.raises(ProviderError) as exc_info:
             storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
         assert exc_info.value.code == ErrorCode.INTERNAL_ERROR
+
+
+# ── Regression tests: incoming adj_close, unreadable files, CSV DST indexes ──
+
+
+def _v01_parquet_with_adj_close(storage, symbol: str) -> None:
+    idx = pd.DatetimeIndex(["2024-01-02", "2024-01-03"], name="date")
+    pd.DataFrame({"close": [1.0, 2.0], "adj_close": [0.9, 1.9]}, index=idx).to_parquet(
+        storage.get_data_path(symbol, "eod_prices"), engine="pyarrow"
+    )
+
+
+@pytest.mark.parametrize("method", ["upsert", "replace_range"])
+def test_incoming_adj_close_merges_into_single_adjusted_close(storage, method):
+    """A v0.1 file plus provider rows still named adj_close give one adjusted_close column."""
+    _v01_parquet_with_adj_close(storage, "SPY")
+    incoming = pd.DataFrame(
+        {"close": [3.0], "adj_close": [2.9]},
+        index=pd.DatetimeIndex(["2024-01-04"], name="date"),
+    )
+    kwargs = {"start": date(2024, 1, 4)} if method == "replace_range" else {}
+    getattr(storage, method)(incoming, "SPY", "eod_prices", "eodhd", **kwargs)
+
+    merged = storage.read("SPY", "eod_prices")
+    assert list(merged.columns) == ["close", "adjusted_close"]
+    assert list(merged["adjusted_close"]) == [0.9, 1.9, 2.9]
+
+
+def test_unreadable_existing_file_is_not_overwritten(storage):
+    """A damaged data file makes merges raise instead of silently replacing the history."""
+    history = pd.DataFrame(
+        {"close": [float(i) for i in range(100)]},
+        index=pd.DatetimeIndex(pd.date_range("2020-01-01", periods=100), name="date"),
+    )
+    storage.upsert(history, "Y", "eod_prices", "p")
+    data_path = storage.get_data_path("Y", "eod_prices")
+    damaged = data_path.read_bytes()[:200]
+    data_path.write_bytes(damaged)
+
+    with pytest.raises(ProviderError) as exc_info:
+        storage.upsert(history.iloc[-1:], "Y", "eod_prices", "p")
+    assert exc_info.value.code == ErrorCode.INTERNAL_ERROR
+    with pytest.raises(ProviderError):
+        storage.replace_range(history.iloc[-5:], "Y", "eod_prices", "p", start=date(2020, 4, 1))
+    assert data_path.read_bytes() == damaged
+    assert storage.read_meta("Y", "eod_prices").row_count == 100
+
+    # An explicit whole-file replace does not merge, so it may still repair the file.
+    storage.write(history, "Y", "eod_prices", "p")
+    assert len(storage.read("Y", "eod_prices")) == 100
+
+
+def _ny_index(timestamps: list[str]) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(timestamps).tz_localize("America/New_York").rename("date")
+
+
+def test_csv_tz_index_spanning_dst_round_trips_and_merges(csv_storage):
+    """CSV files whose UTC offset changes across rows still read back as a DatetimeIndex."""
+    stored = pd.DataFrame(
+        {"close": [1.0, 2.0, 3.0]},
+        index=_ny_index(["2024-03-01 09:30", "2024-03-15 09:30", "2024-04-01 09:30"]),
+    )
+    csv_storage.upsert(stored, "Z", "eod_prices", "yahoo")
+
+    back = csv_storage.read("Z", "eod_prices")
+    assert isinstance(back.index, pd.DatetimeIndex)
+    assert list(back.index.date) == [date(2024, 3, 1), date(2024, 3, 15), date(2024, 4, 1)]
+
+    # Windowed replace keeps rows outside the window
+    replacement = pd.DataFrame({"close": [9.0]}, index=_ny_index(["2024-03-15 09:30"]))
+    csv_storage.replace_range(
+        replacement, "Z", "eod_prices", "yahoo", start=date(2024, 3, 10), end=date(2024, 3, 20)
+    )
+    after_replace = csv_storage.read("Z", "eod_prices")
+    assert list(after_replace["close"]) == [1.0, 9.0, 3.0]
+
+    # Upsert with New York timestamps de-duplicates against the stored (UTC) index
+    revised = pd.DataFrame(
+        {"close": [3.5, 4.0]}, index=_ny_index(["2024-04-01 09:30", "2024-04-02 09:30"])
+    )
+    csv_storage.upsert(revised, "Z", "eod_prices", "yahoo")
+    after_upsert = csv_storage.read("Z", "eod_prices")
+    assert isinstance(after_upsert.index, pd.DatetimeIndex)
+    assert list(after_upsert["close"]) == [1.0, 9.0, 3.5, 4.0]
+
+
+def test_csv_text_index_is_left_unparsed(csv_storage):
+    """Text indexes that are not offset timestamps are not coerced into timestamps."""
+    df = pd.DataFrame({"value": [1.0, 2.0]}, index=pd.Index(["10-K", "10-Q"], name="form"))
+    csv_storage.write(df, "AAPL", "filings", "sec_edgar")
+    back = csv_storage.read("AAPL", "filings")
+    assert not isinstance(back.index, pd.DatetimeIndex)
+    assert list(back.index) == ["10-K", "10-Q"]
+
+
+def test_csv_files_are_opened_with_explicit_utf8(csv_storage, monkeypatch):
+    """Text-mode opens in storage name an encoding, so Windows locales cannot change it."""
+    import builtins
+
+    import finance_downloader.core.storage as storage_module
+
+    text_opens: list[dict] = []
+    real_open = builtins.open
+
+    def recording_open(file, mode="r", *args, **kwargs):
+        if "b" not in mode:
+            text_opens.append({"file": str(file), "encoding": kwargs.get("encoding")})
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(storage_module, "open", recording_open, raising=False)
+    df = pd.DataFrame(
+        {"name": ["Société Générale", "Nestlé"]},
+        index=pd.DatetimeIndex(["2024-01-02", "2024-01-03"], name="date"),
+    )
+    csv_storage.write(df, "EU", "filings", "sec_edgar")
+    assert text_opens
+    assert all(o["encoding"] == "utf-8" for o in text_opens)
+    data_path = csv_storage.get_data_path("EU", "filings")
+    assert "Société Générale" in data_path.read_bytes().decode("utf-8")
+
+
+def test_window_mask_bounds_and_non_datetime_index():
+    idx = pd.DatetimeIndex(["2024-01-01", "2024-01-05", "2024-01-10"], name="date")
+    df = pd.DataFrame({"v": [1, 2, 3]}, index=idx)
+    assert list(window_mask(df, date(2024, 1, 5), None)) == [False, True, True]
+    assert list(window_mask(df, None, date(2024, 1, 5))) == [True, True, False]
+    assert list(window_mask(df, date(2024, 1, 2), date(2024, 1, 9))) == [False, True, False]
+    text_index = pd.DataFrame({"v": [1, 2]}, index=pd.Index(["a", "b"]))
+    assert list(window_mask(text_index, date(2024, 1, 2), None)) == [True, True]
+
+
+def test_metadata_hash_matches_shared_hash_format(storage, sample_eod_df):
+    storage.write(sample_eod_df, "AAPL", "eod_prices", "yahoo")
+    meta = storage.read_meta("AAPL", "eod_prices")
+    data = storage.get_data_path("AAPL", "eod_prices").read_bytes()
+    assert meta.file_hash == sha256_hash([data])
+    assert meta.schema_version == CURRENT_SCHEMA_VERSION

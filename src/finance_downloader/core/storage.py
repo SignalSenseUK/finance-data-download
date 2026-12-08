@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
 import time
 import uuid
-from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +19,22 @@ from loguru import logger
 
 from finance_downloader import __version__
 from finance_downloader.core.errors import ProviderError
-from finance_downloader.core.models import DownloadMetadata, ErrorCode, StorageFormat
+from finance_downloader.core.models import (
+    CURRENT_SCHEMA_VERSION,
+    DownloadMetadata,
+    ErrorCode,
+    StorageFormat,
+    sha256_hash,
+)
+from finance_downloader.utils.clock import Clock, now_utc, system_clock
 
 _LOCK_TIMEOUT_SECONDS = 120
 _STALE_TMP_AGE_SECONDS = 3600
 _CONSISTENT_READ_RETRIES = 3
 _CONSISTENT_READ_SLEEP_SECONDS = 0.05
+_OFFSET_TIMESTAMP_RE = (
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?[+-]\d{2}:?\d{2}$"
+)
 
 
 def _sanitize_symbol(symbol: str) -> str:
@@ -43,6 +51,52 @@ def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     if not df.empty and "adj_close" in df.columns and "adjusted_close" not in df.columns:
         return df.rename(columns={"adj_close": "adjusted_close"})
     return df
+
+
+def _restore_offset_index(df: pd.DataFrame) -> pd.DataFrame:
+    """Parse a CSV index of offset timestamps that read_csv left as strings.
+
+    read_csv cannot rebuild a DatetimeIndex whose UTC offset changes across rows (a tz-aware
+    index spanning a DST change), so those values are parsed as UTC instead.
+    """
+    if df.empty or isinstance(df.index, pd.DatetimeIndex):
+        return df
+    values = df.index.astype(str)
+    if not values.str.match(_OFFSET_TIMESTAMP_RE).all():
+        return df
+    df = df.copy()
+    df.index = pd.DatetimeIndex(pd.to_datetime(values, utc=True), name=df.index.name)
+    return df
+
+
+def _align_index_tz(incoming: pd.DataFrame, existing: pd.DataFrame) -> pd.DataFrame:
+    """Convert incoming to the stored tz; concat of two different tzs loses the DatetimeIndex."""
+    if (
+        isinstance(incoming.index, pd.DatetimeIndex)
+        and isinstance(existing.index, pd.DatetimeIndex)
+        and incoming.index.tz is not None
+        and existing.index.tz is not None
+    ):
+        incoming = incoming.copy()
+        incoming.index = incoming.index.tz_convert(existing.index.tz)
+    return incoming
+
+
+def window_mask(df: pd.DataFrame, start: date | None, end: date | None) -> np.ndarray:
+    """Boolean mask of rows whose index date is inside inclusive [start, end].
+
+    Either bound may be None (open-ended). Frames without a DatetimeIndex are treated as
+    entirely inside the window.
+    """
+    mask = np.ones(len(df), dtype=bool)
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return mask
+    dates = df.index.date
+    if start is not None:
+        mask &= dates >= start
+    if end is not None:
+        mask &= dates <= end
+    return mask
 
 
 def _apply_exclude_date(df: pd.DataFrame, exclude_date: date | None) -> pd.DataFrame:
@@ -67,10 +121,6 @@ def _fsync_dir(dir_path: Path) -> None:
         pass
 
 
-def _compute_bytes_hash(raw: bytes) -> str:
-    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
-
-
 class DataStorage:
     """
     Handles atomic, locked reading and writing of data files with companion metadata sidecars.
@@ -86,18 +136,12 @@ class DataStorage:
         base_dir: str | Path,
         storage_format: StorageFormat = StorageFormat.PARQUET,
         *,
-        clock: Callable[[], datetime] | None = None,
+        clock: Clock = system_clock,
     ):
         self.base_dir = Path(base_dir)
         self.storage_format = storage_format
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._clock = clock
         self.base_dir.mkdir(parents=True, exist_ok=True)
-
-    def _now_utc(self) -> datetime:
-        dt = self._clock()
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
 
     def _get_dir(self, subdir: str) -> Path:
         path = self.base_dir / subdir if subdir else self.base_dir
@@ -159,7 +203,7 @@ class DataStorage:
                     f.flush()
                     os.fsync(f.fileno())
             else:
-                with open(tmp_path, "w", newline="") as f:
+                with open(tmp_path, "w", newline="", encoding="utf-8") as f:
                     df.to_csv(f, index=True)
                     f.flush()
                     os.fsync(f.fileno())
@@ -212,9 +256,9 @@ class DataStorage:
             first_data_date = parsed_dates.min().date()
             last_data_date = parsed_dates.max().date()
 
-        now = self._now_utc()
+        now = now_utc(self._clock)
         meta_fields: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": CURRENT_SCHEMA_VERSION,
             "provider": provider,
             "symbol": symbol,
             "data_type": data_type,
@@ -246,7 +290,7 @@ class DataStorage:
         if self.storage_format == StorageFormat.PARQUET:
             df = pd.read_parquet(buf, engine="pyarrow")
         else:
-            df = pd.read_csv(buf, index_col=0, parse_dates=True)
+            df = _restore_offset_index(pd.read_csv(buf, index_col=0, parse_dates=True))
         return _normalize_columns(df)
 
     def _read_unlocked(self, data_path: Path) -> pd.DataFrame:
@@ -258,6 +302,21 @@ class DataStorage:
         except Exception as e:
             logger.error(f"Error reading {data_path}: {e}")
             return pd.DataFrame()
+
+    def _read_existing_for_write(self, data_path: Path) -> pd.DataFrame:
+        """Read the stored dataset for a merge, raising instead of treating damage as empty."""
+        if not data_path.exists():
+            return pd.DataFrame()
+        try:
+            return self._read_from_bytes(data_path.read_bytes())
+        except Exception as exc:
+            raise ProviderError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Existing data file {data_path} could not be read "
+                f"({type(exc).__name__}: {exc}); refusing to overwrite it. "
+                "Repair or delete the file and re-run.",
+                retryable=False,
+            ) from exc
 
     # ── Write ──────────────────────────────────────────────────────────
 
@@ -274,13 +333,13 @@ class DataStorage:
     ) -> Path:
         """Merge rows into an existing dataset, overwriting matching index rows (keep='last')."""
         with self._dataset_lock(symbol, data_type, subdir):
-            filtered = _apply_exclude_date(df, exclude_date)
+            filtered = _apply_exclude_date(_normalize_columns(df), exclude_date)
             if filtered.empty:
                 logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping upsert")
                 return self.get_data_path(symbol, data_type, subdir)
 
             data_path = self.get_data_path(symbol, data_type, subdir)
-            existing = self._read_unlocked(data_path)
+            existing = self._read_existing_for_write(data_path)
 
             if existing.empty:
                 combined = (
@@ -289,6 +348,7 @@ class DataStorage:
                     else filtered
                 )
             else:
+                filtered = _align_index_tz(filtered, existing)
                 combined = pd.concat([existing, filtered])
                 if isinstance(combined.index, pd.DatetimeIndex):
                     combined = combined[~combined.index.duplicated(keep="last")]
@@ -321,7 +381,7 @@ class DataStorage:
     ) -> Path:
         """Replace all stored rows inside [start, end] with df, keeping rows outside the window."""
         with self._dataset_lock(symbol, data_type, subdir):
-            filtered = _apply_exclude_date(df, exclude_date)
+            filtered = _apply_exclude_date(_normalize_columns(df), exclude_date)
             if filtered.empty:
                 logger.warning(f"Empty DataFrame for {symbol}/{data_type}, skipping replace_range")
                 return self.get_data_path(symbol, data_type, subdir)
@@ -335,7 +395,7 @@ class DataStorage:
                     else filtered
                 )
             else:
-                existing = self._read_unlocked(data_path)
+                existing = self._read_existing_for_write(data_path)
                 if existing.empty or not isinstance(existing.index, pd.DatetimeIndex):
                     combined = (
                         filtered.sort_index()
@@ -343,13 +403,8 @@ class DataStorage:
                         else filtered
                     )
                 else:
-                    dates = existing.index.date
-                    in_window = np.ones(len(existing), dtype=bool)
-                    if start is not None:
-                        in_window &= dates >= start
-                    if end is not None:
-                        in_window &= dates <= end
-                    outside = existing[~in_window]
+                    outside = existing[~window_mask(existing, start, end)]
+                    filtered = _align_index_tz(filtered, existing)
                     if outside.empty:
                         combined = filtered
                     else:
@@ -400,8 +455,8 @@ class DataStorage:
 
             updated = meta.model_copy(
                 update={
-                    "schema_version": 2,
-                    "last_checked": self._now_utc(),
+                    "schema_version": CURRENT_SCHEMA_VERSION,
+                    "last_checked": now_utc(self._clock),
                     "fetch_start": fetch_start,
                     "fetch_end": fetch_end,
                     "package_version": __version__,
@@ -501,7 +556,7 @@ class DataStorage:
 
             try:
                 raw = data_path.read_bytes()
-                actual_hash = _compute_bytes_hash(raw)
+                actual_hash = sha256_hash([raw])
                 df = self._read_from_bytes(raw)
             except Exception as e:
                 logger.error(f"Error reading {data_path}: {e}")

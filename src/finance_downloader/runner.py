@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -26,25 +24,9 @@ from finance_downloader.core.models import (
     parse_settle_after,
 )
 from finance_downloader.core.registry import ProviderRegistry
-from finance_downloader.core.storage import DataStorage
+from finance_downloader.core.storage import DataStorage, window_mask
+from finance_downloader.utils.clock import Clock, now_utc, system_clock
 from finance_downloader.utils.http import redact
-
-
-def _count_rows_in_window(
-    df: pd.DataFrame, start: date | None, end: date | None
-) -> int:
-    """Count rows in df falling inside inclusive [start, end] (open-ended when None)."""
-    if df.empty:
-        return 0
-    if (start is None and end is None) or not isinstance(df.index, pd.DatetimeIndex):
-        return len(df)
-    dates = df.index.date
-    mask = np.ones(len(df), dtype=bool)
-    if start is not None:
-        mask &= dates >= start
-    if end is not None:
-        mask &= dates <= end
-    return int(mask.sum())
 
 
 def _failed_job_result(
@@ -84,11 +66,11 @@ class DownloadRunner:
         config: AppConfig,
         registry: ProviderRegistry,
         *,
-        clock: Callable[[], datetime] | None = None,
+        clock: Clock = system_clock,
     ) -> None:
         self.config = config
         self.registry = registry
-        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
+        self._clock = clock
         self.storage = DataStorage(
             config.output_dir,
             config.storage_format,
@@ -102,10 +84,7 @@ class DownloadRunner:
         exclude_date_override: date | None = None,
     ) -> tuple[date, date | None]:
         """Compute 'today' in job.settle_tz and the exclusive settled-bar cutoff date."""
-        now_utc = self._clock()
-        if now_utc.tzinfo is None:
-            now_utc = now_utc.replace(tzinfo=timezone.utc)
-        now_local = now_utc.astimezone(ZoneInfo(job.settle_tz))
+        now_local = now_utc(self._clock).astimezone(ZoneInfo(job.settle_tz))
         today = now_local.date()
 
         if exclude_date_override is not None:
@@ -339,6 +318,11 @@ class DownloadRunner:
             if effective_cutoff is not None and not df.empty:
                 df = df[df.index.date < effective_cutoff]
 
+            # replace_range keeps stored rows outside [S, E]; fetched rows outside it would
+            # duplicate them and inflate the shrink-guard count.
+            if effective_mode == RefreshMode.FULL and is_datetime_index and not df.empty:
+                df = df[window_mask(df, base_start, base_end)]
+
             # Empty fetch handling
             if df.empty:
                 if effective_mode == RefreshMode.FULL:
@@ -389,7 +373,7 @@ class DownloadRunner:
                     existing = self.storage.read(
                         symbol, job.data_type.value, job.output_subdir
                     )
-                    existing_count = _count_rows_in_window(existing, win_start, win_end)
+                    existing_count = int(window_mask(existing, win_start, win_end).sum())
                     if existing_count > 0 and rows_new < 0.5 * existing_count:
                         msg = (
                             f"Shrink guard refused replace for '{symbol}': "
@@ -477,9 +461,13 @@ class DownloadRunner:
         end_date: date | None = None,
         output_subdir: str = "",
         refresh_mode: RefreshMode | None = None,
-        overlap_days: int = 14,
+        overlap_days: int | None = None,
     ) -> JobResult:
-        """Run an ad-hoc download (not from config file)."""
+        """Run an ad-hoc download (not from config file).
+
+        overlap_days=None keeps the DownloadJob default.
+        """
+        optional = {"overlap_days": overlap_days} if overlap_days is not None else {}
         job = DownloadJob(
             name="adhoc",
             provider=provider_name,
@@ -489,6 +477,6 @@ class DownloadRunner:
             end_date=end_date,
             output_subdir=output_subdir,
             refresh_mode=refresh_mode,
-            overlap_days=overlap_days,
+            **optional,
         )
         return self.run_job(job)
