@@ -112,7 +112,7 @@ def test_cli_providers_shows_which_providers_need_keys(capsys):
     }
     for name in ("eodhd", "finnhub", "alpha_vantage", "databento"):
         assert rows[name] == "Yes", name
-    for name in ("fred", "yahoo", "sec_edgar"):
+    for name in ("fred", "yahoo", "sec_edgar", "cftc", "treasury"):
         assert rows[name] == "No", name
 
 

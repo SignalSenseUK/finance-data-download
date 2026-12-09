@@ -4,12 +4,12 @@ A modular, configuration-driven Python tool for downloading financial market dat
 
 ## Features
 
-- **7 data providers** with a plugin architecture for easy extension
+- **9 data providers** with a plugin architecture for easy extension
 - **JSON configuration** for defining download jobs and provider settings
 - **Refresh modes & settled-bar cutoff** — `incremental`, `rolling_overlap`, and `full` window refreshes with timezone-aware settlement cutoffs
 - **Atomic, locked storage** — per-dataset `FileLock`, temp-file + `fsync` + `os.replace`, and UTC provenance metadata sidecars
 - **Provider-level concurrency** — runs independent provider groups concurrently while serializing calls per provider
-- **Classified errors & secret redaction** — status-aware retries (`429`/`5xx`/timeouts only) for EODHD, FRED, Finnhub and Alpha Vantage (Yahoo, Databento and SEC EDGAR keep their existing retries), and automatic API-key redaction in errors and logs
+- **Classified errors & secret redaction** — status-aware retries (`429`/`5xx`/timeouts only) for EODHD, FRED, Finnhub, Alpha Vantage, CFTC and US Treasury (Yahoo, Databento and SEC EDGAR keep their existing retries), and automatic API-key redaction in errors and logs
 - **CLI with 4 subcommands** — `run`, `fetch`, `providers`, `status`
 - **Parquet and CSV** output formats
 
@@ -24,6 +24,8 @@ A modular, configuration-driven Python tool for downloading financial market dat
 | **Alpha Vantage** (`alpha_vantage`) | Free tier | `incremental` | EOD prices, economic indicators |
 | **Finnhub** (`finnhub`) | Free tier | `incremental` | EOD prices, fundamentals |
 | **SEC EDGAR** (`sec_edgar`) | No | `incremental` | Company financial filings (10-K, 10-Q) |
+| **CFTC COT** (`cftc`) | Optional (`CFTC_APP_TOKEN`) | `full` | Weekly Commitments of Traders positioning (TFF & Disaggregated) |
+| **US Treasury** (`treasury`) | No | `rolling_overlap` | Daily Treasury par yield curve (`yield_curve`) |
 
 ## Breaking Changes in v0.2.0
 
@@ -115,7 +117,7 @@ Create a JSON config file (see `configs/example_config.json`):
 
 Each job accepts optional refresh settings (existing v0.1 configs remain valid without edits):
 
-- **`refresh_mode`:** `incremental` (fetch from `last_data_date + 1 day` and upsert), `rolling_overlap` (re-fetch `overlap_days` behind `last_data_date` and upsert to capture bar revisions), or `full` (re-fetch `[start_date, end_date]` and atomically replace rows inside that window, protected by a 50% shrink guard unless `allow_shrink: true`). When omitted, the provider's default mode is used (`full` for FRED, `incremental` for others).
+- **`refresh_mode`:** `incremental` (fetch from `last_data_date + 1 day` and upsert), `rolling_overlap` (re-fetch `overlap_days` behind `last_data_date` and upsert to capture bar revisions), or `full` (re-fetch `[start_date, end_date]` and atomically replace rows inside that window, protected by a 50% shrink guard unless `allow_shrink: true`). When omitted, the provider's default mode is used (`full` for FRED and CFTC, `rolling_overlap` for US Treasury, `incremental` for others).
 - **`lookback_days`:** When `start_date` is unset, fetch from `today - lookback_days` (in `settle_tz`).
 - **`exclude_partial_today` (default `true`), `settle_tz` (default `"America/New_York"`), `settle_after` (default `"17:00"`):** For daily settled types (`eod_prices`, `yield_curve`), drops today's partial bar when running before `settle_after` in `settle_tz`. Use `"24:00"` with `"UTC"` for 24/7 markets like crypto.
 - **`max_workers` (top-level, default `4`):** Maximum concurrent provider groups; set to `1` for strictly serial execution.
@@ -170,7 +172,9 @@ src/finance_downloader/
 │   ├── databento.py     # Databento
 │   ├── alpha_vantage.py # Alpha Vantage
 │   ├── finnhub.py       # Finnhub
-│   └── sec_edgar.py     # SEC EDGAR
+│   ├── sec_edgar.py     # SEC EDGAR
+│   ├── cftc_cot.py      # CFTC Commitments of Traders
+│   └── us_treasury.py   # US Treasury daily par yield curve
 └── utils/
     ├── clock.py         # Injectable UTC clock helpers
     ├── http.py          # Classified HTTP get, retries, secret redaction
