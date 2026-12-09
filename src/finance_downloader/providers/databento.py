@@ -28,9 +28,9 @@ class DatabentoProvider(BaseProvider):
     name = "databento"
     supported_data_types = [DataType.EOD_PRICES, DataType.INTRADAY]
 
+    default_api_key_env = "DATABENTO_API_KEY"
+
     def __init__(self, config: ProviderConfig | None = None) -> None:
-        if config is None:
-            config = ProviderConfig(api_key_env="DATABENTO_API_KEY")
         super().__init__(config)
         self._client = None
 

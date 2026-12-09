@@ -30,14 +30,14 @@ class AlphaVantageProvider(BaseProvider):
     name = "alpha_vantage"
     supported_data_types = [DataType.EOD_PRICES, DataType.ECONOMIC]
 
+    default_api_key_env = "ALPHAVANTAGE_API_KEY"
+
     def __init__(self, config: ProviderConfig | None = None) -> None:
-        if config is None:
-            config = ProviderConfig(api_key_env="ALPHAVANTAGE_API_KEY")
         super().__init__(config)
         self._session = requests.Session()
         # Free tier: 25 calls/day ≈ conservative 5/min
         self._limiter = RateLimiter(
-            calls_per_minute=config.rate_limit_per_minute or 5
+            calls_per_minute=self.config.rate_limit_per_minute or 5
         )
 
     @provider_retry
@@ -64,9 +64,17 @@ class AlphaVantageProvider(BaseProvider):
                 retryable=False,
             )
 
-        # Alpha Vantage reports quota limits as HTTP 200 with Note or Information
+        # Alpha Vantage reports quota limits as HTTP 200 with Note or Information. The same
+        # Information field also carries "premium endpoint" refusals, which retrying cannot fix.
         if "Note" in data or "Information" in data:
-            msg = data.get("Note") or data.get("Information")
+            msg = str(data.get("Note") or data.get("Information"))
+            if "premium" in msg.lower():
+                raise ProviderError(
+                    ErrorCode.PROVIDER_AUTH,
+                    redact(f"Alpha Vantage premium endpoint not available on this key: {msg}"),
+                    status=resp.status_code,
+                    retryable=False,
+                )
             raise ProviderError(
                 ErrorCode.RATE_LIMITED,
                 redact(f"Alpha Vantage rate limit: {msg}"),
@@ -75,11 +83,13 @@ class AlphaVantageProvider(BaseProvider):
             )
         if "Error Message" in data:
             err_msg = str(data["Error Message"])
-            code = (
-                ErrorCode.SYMBOL_UNKNOWN
-                if "invalid api call" in err_msg.lower()
-                else ErrorCode.PROVIDER_HTTP
-            )
+            lowered = err_msg.lower()
+            if "apikey" in lowered:
+                code = ErrorCode.PROVIDER_AUTH
+            elif "invalid api call" in lowered:
+                code = ErrorCode.SYMBOL_UNKNOWN
+            else:
+                code = ErrorCode.PROVIDER_HTTP
             raise ProviderError(
                 code,
                 redact(f"Alpha Vantage error: {err_msg}"),
@@ -215,6 +225,13 @@ class AlphaVantageProvider(BaseProvider):
 
         if df.empty:
             return df
+        missing = [c for c in ("date", "value") if c not in df.columns]
+        if missing:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Alpha Vantage {function} response missing required columns {missing}",
+                retryable=False,
+            )
 
         df["date"] = pd.to_datetime(df["date"])
         df = df.set_index("date")

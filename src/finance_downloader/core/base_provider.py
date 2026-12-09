@@ -27,9 +27,14 @@ class BaseProvider(ABC):
 
     name: str = ""
     supported_data_types: list[DataType] = []
+    # Environment variable read for the API key when the config does not name one.
+    default_api_key_env: str | None = None
 
     def __init__(self, config: ProviderConfig | None = None) -> None:
-        self.config = config or ProviderConfig()
+        config = config or ProviderConfig()
+        if config.api_key_env is None and self.default_api_key_env:
+            config = config.model_copy(update={"api_key_env": self.default_api_key_env})
+        self.config = config
         self._api_key: str | None = None
         if self.config.api_key_env:
             self._api_key = os.environ.get(self.config.api_key_env)

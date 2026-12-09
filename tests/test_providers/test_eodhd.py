@@ -207,3 +207,32 @@ def test_eodhd_failing_request_redacts_api_key_in_result_and_logs(monkeypatch, t
     assert provider._session.get.call_count == 3
     assert secret not in (res.error or "")
     assert all(secret not in line for line in captured)
+
+
+@pytest.mark.parametrize("data_type", [DataType.EOD_PRICES, DataType.DIVIDENDS, DataType.SPLITS])
+@pytest.mark.parametrize(
+    "body",
+    [
+        [{"value": 0.24}],  # records without a date
+        {"error": "Ticker not found"},  # error object with HTTP 200
+    ],
+)
+@patch.object(EodhdProvider, "_get")
+def test_malformed_time_series_body_is_parse_error(mock_get, eodhd, data_type, body):
+    mock_get.return_value = body
+    job = DownloadJob(name="test", provider="eodhd", data_type=data_type, symbols=["AAPL"])
+    with pytest.raises(ProviderError) as exc_info:
+        eodhd.download(job)
+    assert exc_info.value.code == ErrorCode.PARSE_ERROR
+
+
+def test_api_key_env_defaults_when_config_omits_it(monkeypatch):
+    """A config entry without api_key_env still reads EODHD_API_KEY and keeps other settings."""
+    monkeypatch.setenv("EODHD_API_KEY", "eodhd_default_env_key_1")
+    provider = EodhdProvider(config=ProviderConfig(rate_limit_per_minute=7))
+    assert provider.api_key == "eodhd_default_env_key_1"
+    assert provider.requires_api_key()
+    assert provider._limiter.calls_per_minute == 7
+
+    monkeypatch.delenv("EODHD_API_KEY")
+    assert not EodhdProvider(config=ProviderConfig()).is_available()

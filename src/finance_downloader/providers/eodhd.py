@@ -35,13 +35,13 @@ class EodhdProvider(BaseProvider):
         DataType.FUNDAMENTALS,
     ]
 
+    default_api_key_env = "EODHD_API_KEY"
+
     def __init__(self, config: ProviderConfig | None = None) -> None:
-        if config is None:
-            config = ProviderConfig(api_key_env="EODHD_API_KEY")
         super().__init__(config)
         self._session = requests.Session()
         self._limiter = RateLimiter(
-            calls_per_minute=config.rate_limit_per_minute or 20
+            calls_per_minute=self.config.rate_limit_per_minute or 20
         )
 
     def _symbol(self, symbol: str) -> str:
@@ -80,6 +80,24 @@ class EodhdProvider(BaseProvider):
                 retryable=False,
             ) from None
 
+    def _dated_frame(self, data: object, endpoint: str, symbol: str) -> pd.DataFrame:
+        """Turn an EODHD time-series body (a list of records with 'date') into a frame."""
+        if not isinstance(data, list):
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"EODHD {endpoint} response for '{symbol}' is not a list of records",
+                retryable=False,
+            )
+        df = pd.DataFrame(data)
+        if "date" not in df.columns:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"EODHD {endpoint} response for '{symbol}' missing required 'date' column",
+                retryable=False,
+            )
+        df["date"] = pd.to_datetime(df["date"])
+        return df.set_index("date")
+
     def download(self, job: DownloadJob, start_override: date | None = None) -> pd.DataFrame:
         symbol = job.symbols[0]
         data_type = job.data_type
@@ -111,15 +129,7 @@ class EodhdProvider(BaseProvider):
         if not data:
             return pd.DataFrame()
 
-        df = pd.DataFrame(data)
-        if "date" not in df.columns:
-            raise ProviderError(
-                ErrorCode.PARSE_ERROR,
-                f"EODHD EOD response for '{symbol}' missing required 'date' column",
-                retryable=False,
-            )
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date")
+        df = self._dated_frame(data, "eod", symbol)
 
         cols = ["open", "high", "low", "close", "volume", "adjusted_close"]
         available = [c for c in cols if c in df.columns]
@@ -141,9 +151,7 @@ class EodhdProvider(BaseProvider):
         if not data:
             return pd.DataFrame()
 
-        df = pd.DataFrame(data)
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date")
+        df = self._dated_frame(data, "div", symbol)
 
         if "value" in df.columns:
             df = df.rename(columns={"value": "amount"})
@@ -166,9 +174,7 @@ class EodhdProvider(BaseProvider):
         if not data:
             return pd.DataFrame()
 
-        df = pd.DataFrame(data)
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date")
+        df = self._dated_frame(data, "splits", symbol)
 
         if "split" in df.columns:
             df = df.rename(columns={"split": "ratio"})

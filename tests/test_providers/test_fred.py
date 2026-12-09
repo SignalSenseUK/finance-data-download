@@ -297,3 +297,11 @@ def test_fred_keyed_failure_redacts_api_key_in_result_and_logs(monkeypatch, tmp_
     assert res.error_code == ErrorCode.PROVIDER_AUTH
     assert secret not in (res.error or "")
     assert all(secret not in line for line in captured)
+
+
+def test_config_without_api_key_env_still_uses_fred_api_key(monkeypatch):
+    """A `"fred": {}` config entry must not silently drop to keyless mode."""
+    monkeypatch.setenv("FRED_API_KEY", "fred_default_env_key_77")
+    fred = FredProvider(config=ProviderConfig())
+    assert fred.api_key == "fred_default_env_key_77"
+    assert fred._limiter.calls_per_minute == 120

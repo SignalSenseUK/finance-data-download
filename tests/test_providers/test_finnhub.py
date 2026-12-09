@@ -192,3 +192,39 @@ def test_finnhub_503_retried_three_times(monkeypatch):
     assert exc_info.value.code == ErrorCode.PROVIDER_HTTP
     assert exc_info.value.retryable is True
     assert provider._session.get.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"s": "ok", "t": [1704067200], "c": [154.0]},  # missing o/h/l/v
+        {"s": "ok", "t": [1704067200, 1704153600], "o": [1.0], "h": [1.0], "l": [1.0],
+         "c": [1.0], "v": [1]},  # ragged arrays
+    ],
+)
+@patch.object(FinnhubProvider, "_get")
+def test_malformed_candles_are_parse_error(mock_get, finnhub, body):
+    mock_get.return_value = body
+    job = DownloadJob(name="test", provider="finnhub", data_type=DataType.EOD_PRICES, symbols=["A"])
+    with pytest.raises(ProviderError) as exc_info:
+        finnhub.download(job)
+    assert exc_info.value.code == ErrorCode.PARSE_ERROR
+
+
+def test_non_object_json_body_is_parse_error(monkeypatch):
+    monkeypatch.setenv("FINNHUB_API_KEY", "finnhub_list_body_key")
+    provider = FinnhubProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 200
+    resp.url = f"{BASE_URL}/stock/candle"
+    resp.headers = {}
+    resp.json.return_value = ["unexpected"]
+    provider._session.get.return_value = resp
+    provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
+
+    job = DownloadJob(name="test", provider="finnhub", data_type=DataType.EOD_PRICES, symbols=["A"])
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+    assert exc_info.value.code == ErrorCode.PARSE_ERROR
+    assert provider._session.get.call_count == 1

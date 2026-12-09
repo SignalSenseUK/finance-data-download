@@ -44,16 +44,16 @@ class FredProvider(BaseProvider):
     name = "fred"
     supported_data_types = [DataType.ECONOMIC]
 
+    default_api_key_env = "FRED_API_KEY"
+
     def __init__(self, config: ProviderConfig | None = None) -> None:
-        if config is None:
-            config = ProviderConfig(api_key_env="FRED_API_KEY")
         super().__init__(config)
         self._session = requests.Session()
         default_rpm = (
             _KEYED_RATE_LIMIT_PER_MIN if self.api_key else _KEYLESS_RATE_LIMIT_PER_MIN
         )
         self._limiter = RateLimiter(
-            calls_per_minute=config.rate_limit_per_minute or default_rpm
+            calls_per_minute=self.config.rate_limit_per_minute or default_rpm
         )
         self._mode_logged = False
 
@@ -73,7 +73,10 @@ class FredProvider(BaseProvider):
         if self.api_key:
             logger.info("FRED provider using keyed JSON API")
         else:
-            logger.info("FRED provider using keyless CSV endpoint (FRED_API_KEY not set)")
+            logger.info(
+                "FRED provider using keyless CSV endpoint "
+                f"(${self.config.api_key_env} not set)"
+            )
 
     @provider_retry
     def _get_response(

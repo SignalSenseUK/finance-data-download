@@ -11,6 +11,7 @@ from finance_downloader.core.models import (
     JobResult,
     RefreshMode,
 )
+from finance_downloader.core.registry import ProviderRegistry
 
 
 def test_cli_fetch_flags_and_error_code_output(capsys, monkeypatch, tmp_path):
@@ -100,13 +101,40 @@ def test_cli_fetch_flags_and_error_code_output(capsys, monkeypatch, tmp_path):
     assert "PROVIDER_AUTH" in out_run
 
 
-def test_cli_providers_shows_fred_without_required_key(capsys):
-    """CLI providers lists FRED as not requiring an API key."""
-    parser = build_parser()
-    args = parser.parse_args(["providers"])
-    rc = cmd_providers(args)
+def test_cli_providers_shows_which_providers_need_keys(capsys):
+    """Keyed providers show Yes; FRED (keyless fallback), Yahoo and SEC EDGAR show No."""
+    rc = cmd_providers(build_parser().parse_args(["providers"]))
     assert rc == 0
-    out = capsys.readouterr().out
-    fred_lines = [line for line in out.splitlines() if line.startswith("fred")]
-    assert len(fred_lines) == 1
-    assert "No" in fred_lines[0]
+    rows = {
+        parts[0]: parts[1]
+        for parts in (line.split() for line in capsys.readouterr().out.splitlines())
+        if len(parts) >= 2
+    }
+    for name in ("eodhd", "finnhub", "alpha_vantage", "databento"):
+        assert rows[name] == "Yes", name
+    for name in ("fred", "yahoo", "sec_edgar"):
+        assert rows[name] == "No", name
+
+
+def test_cli_fetch_loads_provider_api_key_from_default_env(monkeypatch, tmp_path):
+    """fetch builds providers without api_key_env; they must still read their key variable."""
+    monkeypatch.setenv("EODHD_API_KEY", "eodhd_fetch_default_key")
+    monkeypatch.setattr("finance_downloader.cli.registry", ProviderRegistry())
+    seen: dict = {}
+
+    class FakeRunner:
+        def __init__(self, config, reg):
+            seen["api_key"] = reg.get_provider("eodhd").api_key
+
+        def run_adhoc(self, **kwargs):
+            return JobResult(
+                job_name="adhoc", provider="eodhd", data_type="eod_prices", total_symbols=0
+            )
+
+    monkeypatch.setattr("finance_downloader.cli.DownloadRunner", FakeRunner)
+    args = build_parser().parse_args(
+        ["fetch", "--provider", "eodhd", "--symbols", "SPY.US", "--data-type", "eod_prices",
+         "--output-dir", str(tmp_path)]
+    )
+    assert cmd_fetch(args) == 0
+    assert seen["api_key"] == "eodhd_fetch_default_key"

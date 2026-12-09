@@ -31,13 +31,13 @@ class FinnhubProvider(BaseProvider):
     name = "finnhub"
     supported_data_types = [DataType.EOD_PRICES, DataType.FUNDAMENTALS]
 
+    default_api_key_env = "FINNHUB_API_KEY"
+
     def __init__(self, config: ProviderConfig | None = None) -> None:
-        if config is None:
-            config = ProviderConfig(api_key_env="FINNHUB_API_KEY")
         super().__init__(config)
         self._session = requests.Session()
         self._limiter = RateLimiter(
-            calls_per_minute=config.rate_limit_per_minute or 60
+            calls_per_minute=self.config.rate_limit_per_minute or 60
         )
 
     @provider_retry
@@ -61,7 +61,7 @@ class FinnhubProvider(BaseProvider):
             not_found=not_found,
         )
         try:
-            return resp.json()
+            data = resp.json()
         except ValueError as exc:
             raise ProviderError(
                 ErrorCode.PARSE_ERROR,
@@ -69,6 +69,14 @@ class FinnhubProvider(BaseProvider):
                 status=resp.status_code,
                 retryable=False,
             ) from None
+        if not isinstance(data, dict):
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Unexpected non-object JSON response from Finnhub for {endpoint}",
+                status=resp.status_code,
+                retryable=False,
+            )
+        return data
 
     def download(
         self, job: DownloadJob, start_override: date | None = None
@@ -103,14 +111,28 @@ class FinnhubProvider(BaseProvider):
         if data.get("s") == "no_data" or "t" not in data:
             return pd.DataFrame()
 
-        df = pd.DataFrame({
-            "date": pd.to_datetime(data["t"], unit="s"),
-            "open": data["o"],
-            "high": data["h"],
-            "low": data["l"],
-            "close": data["c"],
-            "volume": data["v"],
-        })
+        missing = [k for k in ("o", "h", "l", "c", "v") if k not in data]
+        if missing:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Finnhub candle response for '{symbol}' missing fields {missing}",
+                retryable=False,
+            )
+        try:
+            df = pd.DataFrame({
+                "date": pd.to_datetime(data["t"], unit="s"),
+                "open": data["o"],
+                "high": data["h"],
+                "low": data["l"],
+                "close": data["c"],
+                "volume": data["v"],
+            })
+        except (ValueError, TypeError) as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Finnhub candle response for '{symbol}' is malformed: {exc}",
+                retryable=False,
+            ) from None
 
         df = df.set_index("date")
         return df

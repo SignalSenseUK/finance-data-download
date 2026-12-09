@@ -219,3 +219,61 @@ def test_alpha_vantage_failure_redacts_apikey_in_result_and_logs(monkeypatch, tm
     assert provider._session.get.call_count == 1
     assert secret not in (res.error or "")
     assert all(secret not in line for line in captured)
+
+
+def _av_provider_with_body(monkeypatch, payload):
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "av_secret_class_4242")
+    provider = AlphaVantageProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 200
+    resp.url = f"{BASE_URL}?apikey=av_secret_class_4242"
+    resp.headers = {}
+    resp.json.return_value = payload
+    provider._session.get.return_value = resp
+    provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
+    provider._get.retry.sleep = lambda _: None  # type: ignore[attr-defined]
+    return provider
+
+
+def test_alpha_vantage_premium_information_is_auth_and_not_retried(monkeypatch):
+    """A premium-endpoint refusal cannot be fixed by waiting, so it is not RATE_LIMITED."""
+    provider = _av_provider_with_body(
+        monkeypatch,
+        {"Information": "Thank you for using Alpha Vantage! This is a premium endpoint."},
+    )
+    job = DownloadJob(
+        name="test", provider="alpha_vantage", data_type=DataType.EOD_PRICES, symbols=["AAPL"]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+
+    assert exc_info.value.code == ErrorCode.PROVIDER_AUTH
+    assert exc_info.value.retryable is False
+    assert provider._session.get.call_count == 1
+
+
+def test_alpha_vantage_invalid_apikey_error_message_is_auth(monkeypatch):
+    provider = _av_provider_with_body(
+        monkeypatch,
+        {"Error Message": "the parameter apikey is invalid or missing. Please claim your key."},
+    )
+    job = DownloadJob(
+        name="test", provider="alpha_vantage", data_type=DataType.EOD_PRICES, symbols=["AAPL"]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+
+    assert exc_info.value.code == ErrorCode.PROVIDER_AUTH
+    assert provider._session.get.call_count == 1
+
+
+@patch.object(AlphaVantageProvider, "_get")
+def test_download_economic_missing_value_column_is_parse_error(mock_get, alpha_vantage):
+    mock_get.return_value = {"name": "Real GDP", "data": [{"date": "2024-01-01"}]}
+    job = DownloadJob(
+        name="test", provider="alpha_vantage", data_type=DataType.ECONOMIC, symbols=["GDP"]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        alpha_vantage.download(job)
+    assert exc_info.value.code == ErrorCode.PARSE_ERROR

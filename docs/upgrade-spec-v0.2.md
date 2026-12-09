@@ -262,6 +262,8 @@ The message MUST already be redacted when the exception is constructed. `utils/h
 
 ## 5. Provider Changes
 
+**API key variable:** `BaseProvider` gains a class attribute `default_api_key_env: str | None`. When the `ProviderConfig` passed in does not set `api_key_env` (including `fetch`, which passes `ProviderConfig()`, and config entries such as `"fred": {}`), the provider uses this default. `eodhd`, `fred`, `finnhub`, `alpha_vantage` and `databento` set it to their documented variable.
+
 ### 5.1 Column standardization (`eodhd`, `yahoo`, `alpha_vantage`)
 
 All three MUST emit `open, high, low, close, volume, adjusted_close` (whichever are available). Because `read()` maps old files, an upsert onto a v0.1 file produces a single `adjusted_close` column, never both.
@@ -293,7 +295,7 @@ All three MUST emit `open, high, low, close, volume, adjusted_close` (whichever 
 
 ### 5.5 `providers/alpha_vantage.py`
 
-- Route requests through `utils/http.get` so the `apikey` parameter is redacted. Alpha Vantage reports quota errors as HTTP 200 with a `Note` or `Information` field; map those to `RATE_LIMITED` (retryable).
+- Route requests through `utils/http.get` so the `apikey` parameter is redacted. Alpha Vantage reports quota errors as HTTP 200 with a `Note` or `Information` field; map those to `RATE_LIMITED` (retryable). Exception: an `Information` or `Note` message that mentions a premium endpoint (for example `TIME_SERIES_DAILY_ADJUSTED` on a free key) maps to `PROVIDER_AUTH` and is not retried. An `Error Message` that mentions `apikey` (invalid or missing key) also maps to `PROVIDER_AUTH`; `Invalid API call` stays `SYMBOL_UNKNOWN`.
 
 ---
 
