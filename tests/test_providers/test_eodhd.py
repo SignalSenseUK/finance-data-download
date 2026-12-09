@@ -214,6 +214,7 @@ def test_eodhd_failing_request_redacts_api_key_in_result_and_logs(monkeypatch, t
     "body",
     [
         [{"value": 0.24}],  # records without a date
+        [{"date": "not-a-date", "close": 1.0}],  # unparseable date string
         {"error": "Ticker not found"},  # error object with HTTP 200
     ],
 )

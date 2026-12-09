@@ -148,8 +148,20 @@ def test_eod_outputsize_follows_start_distance(mock_get, alpha_vantage, days_bac
 @pytest.mark.parametrize(
     "payload",
     [
-        {"Note": "Thank you for using Alpha Vantage! Our standard API rate limit is 25/day."},
-        {"Information": "We have detected your API key and standard rate limit reached."},
+        {
+            "Note": (
+                "Thank you for using Alpha Vantage! Our standard API call frequency is "
+                "5 calls per minute and 500 calls per day. Please visit "
+                "https://www.alphavantage.co/premium/."
+            )
+        },
+        {
+            "Information": (
+                "Thank you for using Alpha Vantage! Our standard API rate limit is 25 "
+                "requests per day. Please subscribe to any of the premium plans at "
+                "https://www.alphavantage.co/premium/ to instantly remove all daily rate limits."
+            )
+        },
     ],
 )
 def test_alpha_vantage_quota_note_or_information_is_rate_limited(monkeypatch, payload):
@@ -277,3 +289,24 @@ def test_download_economic_missing_value_column_is_parse_error(mock_get, alpha_v
     with pytest.raises(ProviderError) as exc_info:
         alpha_vantage.download(job)
     assert exc_info.value.code == ErrorCode.PARSE_ERROR
+
+
+@patch.object(AlphaVantageProvider, "_get")
+def test_download_invalid_dates_are_parse_error(mock_get, alpha_vantage):
+    mock_get.return_value = {"name": "Real GDP", "data": [{"date": "not-a-date", "value": "1.0"}]}
+    econ_job = DownloadJob(
+        name="test", provider="alpha_vantage", data_type=DataType.ECONOMIC, symbols=["GDP"]
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        alpha_vantage.download(econ_job)
+    assert exc_info.value.code == ErrorCode.PARSE_ERROR
+
+    mock_get.return_value = {
+        "Time Series (Daily)": {"not-a-date": {"4. close": "150.0"}}
+    }
+    eod_job = DownloadJob(
+        name="test", provider="alpha_vantage", data_type=DataType.EOD_PRICES, symbols=["AAPL"]
+    )
+    with pytest.raises(ProviderError) as exc_info2:
+        alpha_vantage.download(eod_job)
+    assert exc_info2.value.code == ErrorCode.PARSE_ERROR

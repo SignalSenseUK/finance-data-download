@@ -72,11 +72,13 @@ class FredProvider(BaseProvider):
         self._mode_logged = True
         if self.api_key:
             logger.info("FRED provider using keyed JSON API")
-        else:
+        elif self.config.api_key_env:
             logger.info(
                 "FRED provider using keyless CSV endpoint "
                 f"(${self.config.api_key_env} not set)"
             )
+        else:
+            logger.info("FRED provider using keyless CSV endpoint (API key disabled)")
 
     @provider_retry
     def _get_response(

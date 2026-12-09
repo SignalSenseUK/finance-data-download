@@ -95,7 +95,14 @@ class EodhdProvider(BaseProvider):
                 f"EODHD {endpoint} response for '{symbol}' missing required 'date' column",
                 retryable=False,
             )
-        df["date"] = pd.to_datetime(df["date"])
+        try:
+            df["date"] = pd.to_datetime(df["date"])
+        except (ValueError, TypeError) as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"EODHD {endpoint} response for '{symbol}' has invalid dates: {exc}",
+                retryable=False,
+            ) from None
         return df.set_index("date")
 
     def download(self, job: DownloadJob, start_override: date | None = None) -> pd.DataFrame:

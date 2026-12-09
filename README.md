@@ -9,7 +9,7 @@ A modular, configuration-driven Python tool for downloading financial market dat
 - **Refresh modes & settled-bar cutoff** — `incremental`, `rolling_overlap`, and `full` window refreshes with timezone-aware settlement cutoffs
 - **Atomic, locked storage** — per-dataset `FileLock`, temp-file + `fsync` + `os.replace`, and UTC provenance metadata sidecars
 - **Provider-level concurrency** — runs independent provider groups concurrently while serializing calls per provider
-- **Classified errors & secret redaction** — status-aware retries (`429`/`5xx`/timeouts only) for EODHD, FRED, Finnhub and Alpha Vantage (Yahoo and Databento keep their client-library retries), and automatic API-key redaction in errors and logs
+- **Classified errors & secret redaction** — status-aware retries (`429`/`5xx`/timeouts only) for EODHD, FRED, Finnhub and Alpha Vantage (Yahoo, Databento and SEC EDGAR keep their existing retries), and automatic API-key redaction in errors and logs
 - **CLI with 4 subcommands** — `run`, `fetch`, `providers`, `status`
 - **Parquet and CSV** output formats
 

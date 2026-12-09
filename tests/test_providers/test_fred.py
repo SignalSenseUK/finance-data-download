@@ -305,3 +305,29 @@ def test_config_without_api_key_env_still_uses_fred_api_key(monkeypatch):
     fred = FredProvider(config=ProviderConfig())
     assert fred.api_key == "fred_default_env_key_77"
     assert fred._limiter.calls_per_minute == 120
+
+
+def test_explicit_empty_api_key_env_forces_keyless_with_clean_log(monkeypatch):
+    """Setting api_key_env='' disables keyed mode and logs cleanly without '$ not set'."""
+    monkeypatch.setenv("FRED_API_KEY", "fred_ignored_key_123456")
+    setup_logging("INFO")
+    captured: list[str] = []
+    sink_id = logger.add(lambda msg: captured.append(str(msg)), level="INFO")
+    try:
+        fred = FredProvider(config=ProviderConfig(api_key_env=""))
+        assert fred.api_key is None
+        fred._session = MagicMock(spec=requests.Session)
+        fred._session.get.return_value = _mock_response(
+            200, text="observation_date,GDP\n2024-01-01,28.0\n"
+        )
+        job = DownloadJob(
+            name="test", provider="fred", data_type=DataType.ECONOMIC, symbols=["GDP"]
+        )
+        fred.download(job)
+    finally:
+        logger.remove(sink_id)
+
+    mode_logs = [m for m in captured if "FRED provider using" in m]
+    assert len(mode_logs) == 1
+    assert "($ not set)" not in mode_logs[0]
+    assert "API key disabled" in mode_logs[0]

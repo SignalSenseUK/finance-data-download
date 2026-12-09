@@ -65,10 +65,11 @@ class AlphaVantageProvider(BaseProvider):
             )
 
         # Alpha Vantage reports quota limits as HTTP 200 with Note or Information. The same
-        # Information field also carries "premium endpoint" refusals, which retrying cannot fix.
+        # Information field also carries "premium endpoint" refusals (which retrying cannot fix),
+        # while ordinary rate-limit messages mention "premium plans" / "/premium/" as an upsell.
         if "Note" in data or "Information" in data:
             msg = str(data.get("Note") or data.get("Information"))
-            if "premium" in msg.lower():
+            if "premium endpoint" in msg.lower():
                 raise ProviderError(
                     ErrorCode.PROVIDER_AUTH,
                     redact(f"Alpha Vantage premium endpoint not available on this key: {msg}"),
@@ -133,7 +134,14 @@ class AlphaVantageProvider(BaseProvider):
             return pd.DataFrame()
 
         df = pd.DataFrame.from_dict(time_series, orient="index")
-        df.index = pd.to_datetime(df.index)
+        try:
+            df.index = pd.to_datetime(df.index)
+        except (ValueError, TypeError) as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Alpha Vantage EOD response for '{symbol}' has invalid dates: {exc}",
+                retryable=False,
+            ) from None
         df.index.name = "date"
         df = df.sort_index()
 
@@ -233,7 +241,14 @@ class AlphaVantageProvider(BaseProvider):
                 retryable=False,
             )
 
-        df["date"] = pd.to_datetime(df["date"])
+        try:
+            df["date"] = pd.to_datetime(df["date"])
+        except (ValueError, TypeError) as exc:
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Alpha Vantage {function} response has invalid dates: {exc}",
+                retryable=False,
+            ) from None
         df = df.set_index("date")
         df = df.sort_index()
         df["value"] = pd.to_numeric(df["value"], errors="coerce")
