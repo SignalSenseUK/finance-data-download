@@ -32,7 +32,8 @@ client = DataClient(config, clock=my_utc_clock)
 
 - **Isolated registry:** Each `DataClient` creates its own `ProviderRegistry` and calls `discover_providers()`. It never uses the module-level `registry` singleton.
 - **Lazy providers:** Providers are **not** instantiated at construction time (avoiding unnecessary `requests.Session` creation). Provider names and supported `DataType`s are validated on the class via `ProviderRegistry.get_provider_class()`. An instance is created lazily under a client-level lock only on the first network sync or quote request for that provider.
-- **Thread & process safety:** Per-dataset in-process locks deduplicate concurrent syncs for the same stale dataset across threads, while `DataStorage`'s cross-process `FileLock` serializes writes against background CLI runs.
+- **Thread & process safety:** Per-dataset in-process locks, keyed by `(subdir, symbol, data_type)` like the storage path, deduplicate concurrent syncs for the same stale dataset across threads, while `DataStorage`'s cross-process `FileLock` serializes writes against background CLI runs.
+- **Provider creation failures:** If a provider's constructor raises (for example an invalid `extra["realtime_batch_size"]` for EODHD), `get_series` returns a frame with `ErrorCode.INTERNAL_ERROR` (and any cached data) and `get_quotes` reports `INTERNAL_ERROR` for every symbol; neither raises.
 
 ---
 
@@ -43,8 +44,10 @@ When you call `get_series(provider, symbol, data_type, ...)`:
 1. `DataClient` searches `config.jobs` for jobs matching `(provider, data_type)` whose `symbols` contain `symbol`.
 2. **One match:** Uses that job's `output_subdir` and refresh settings (`refresh_mode`, `overlap_days`, `lookback_days`, `start_date`, `end_date`, settle fields, `allow_shrink`, `extra`).
 3. **No match:** Uses `subdir=""` and `DownloadJob` defaults.
-4. **Multiple matches:** Raises `ValueError` (ambiguous config) unless you pass an explicit `subdir=...` override.
-5. **Programming errors:** Unknown provider name, unsupported `DataType`, or `DataType.REALTIME_QUOTE` in `get_series` raise `ValueError`.
+4. **Multiple matches:** Raises `ValueError` (ambiguous config) unless you pass an explicit `subdir=...`.
+5. **Explicit `subdir=`:** Always sets the subdir. Only a matching job whose `output_subdir` equals it lends its refresh settings; with no such job, `DownloadJob` defaults apply; with several, `ValueError`.
+6. **Provider ownership:** If the stored metadata at the resolved path names a different provider, that data is never returned or overwritten: `refresh="never"` returns `NOT_CACHED`, and a sync is refused with `ErrorCode.INTERNAL_ERROR`. Pass a different `subdir=` to keep the providers apart.
+7. **Programming errors:** Unknown provider name, unsupported `DataType`, `DataType.REALTIME_QUOTE` in `get_series`, an invalid `refresh` value, or an invalid `overlap_days`/`refresh_mode` override raise `ValueError`. Date arguments of the wrong type raise `TypeError`.
 
 ---
 
@@ -69,6 +72,7 @@ frame = client.get_series(
 ```
 
 - `start` and `end` are **inclusive** and only slice the returned `frame.df`; they never change what is fetched or stored.
+- `start`, `end`, `stale_before` and `exclude_date` accept `date`, `datetime` or `pd.Timestamp`; datetimes are reduced to their date (`.date()`, no timezone conversion).
 - `frame.df` is always a **private copy**—mutating it never affects the cache or other frames.
 - **Index guarantees (`SeriesFrame`):**
   - Daily and weekly series (every `DatetimeIndex` type except `ECONOMIC_CALENDAR`) are returned with a **tz-naive** `DatetimeIndex` named `"date"`, sorted ascending. Timezone-aware stored indexes (such as `yfinance` exchange timezones) drop their timezone via `tz_localize(None)` so local trading dates are preserved.
@@ -94,7 +98,7 @@ Let `now = clock()` (UTC) and `checked = meta.last_checked or meta.last_download
 | Sync failed, local data exists | Cached slice | `True` | Failed `ErrorCode` |
 | Sync failed, no local data | Empty | `True` | Failed `ErrorCode` |
 | `refresh="never"`, local data exists | Cached slice | `True` | `None` |
-| `refresh="never"`, no local data | Empty | `True` | `ErrorCode.NOT_CACHED` |
+| `refresh="never"`, no local data (or metadata without data rows) | Empty | `True` | `ErrorCode.NOT_CACHED` |
 
 `refresh="never"` makes zero network calls and instantiates no providers, supporting fully offline execution.
 
@@ -109,7 +113,7 @@ parquet_path, meta_path = client.snapshot_to(frame, "./snapshots/2026-12-10", "s
 restored = client.load_snapshot("./snapshots/2026-12-10", "spy_eod")
 ```
 
-- `key` must match `^[A-Za-z0-9._-]+$` (excluding `.` and `..`); otherwise `ValueError`.
+- `key` must consist entirely of `[A-Za-z0-9._-]` characters (excluding `.` and `..`); otherwise `ValueError`.
 - Always writes `<key>.parquet` (Parquet regardless of `config.storage_format`) plus `<key>.meta.json` containing `snapshot_file_hash`, `source_file_hash`, `slice_start`, `slice_end`, `row_count`, `created_at` (UTC), and `package_version`.
 - **Atomic immutability:** Writes temp files, calls `fsync`, and publishes with `os.link()`. If either target file already exists, raises `FileExistsError` without overwriting.
 - **Tamper detection:** `load_snapshot()` recomputes SHA-256 of `<key>.parquet` against `snapshot_file_hash` and raises `ValueError` on mismatch. Returned frames have `from_cache=True`.
@@ -127,8 +131,11 @@ print(quotes.requested_at)  # UTC datetime from client clock
 print(quotes.errors)        # dict[str, ErrorCode] for any failed/unknown symbols
 ```
 
-- **Batching (EODHD):** Splits requests into batches of `realtime_batch_size` (default `15`, configurable via `ProviderConfig.extra["realtime_batch_size"]`) using `GET /real-time/{first}?s={rest}&fmt=json`.
+- **Batching (EODHD):** Splits requests into batches of `realtime_batch_size` (default `15`, configurable via `ProviderConfig.extra["realtime_batch_size"]`, which must be a positive integer) using `GET /real-time/{first}?s={rest}&fmt=json`.
+- **Duplicate symbols:** Symbols that map to the same EODHD code (`SPY`, `SPY.US`, `spy`) are requested once; each distinct requested symbol gets one row.
+- **Timestamps:** `timestamp_utc` is parsed from Unix seconds. Missing, non-numeric, non-positive or out-of-range values (including millisecond timestamps) become `NaT`.
 - **Failure isolation:** Missing or all-`NA` symbols with no timestamp are reported as `ErrorCode.SYMBOL_UNKNOWN` in `quotes.errors`. A failed batch records its `ErrorCode` for every symbol in that batch while other batches continue.
+- **Unexpected errors:** A batch that fails with a non-`ProviderError` exception logs a redacted warning and reports `INTERNAL_ERROR` for its symbols.
 - **Missing API key:** If the provider is unavailable, returns an empty DataFrame with `ErrorCode.PROVIDER_AUTH` for every requested symbol and makes no HTTP calls.
 - **Unsupported provider:** Raises `ValueError`.
 - **Freshness:** EODHD quotes are delayed; judge quote freshness from `df["timestamp_utc"]`, not `quotes.requested_at`.

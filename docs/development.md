@@ -4,17 +4,18 @@
 
 ```text
 src/finance_downloader/
-├── __init__.py          # Package version (__version__)
+├── __init__.py          # __version__ and public exports (DataClient, SeriesFrame, QuoteFrame, DataType, RefreshMode, ErrorCode)
 ├── __main__.py          # python -m finance_downloader entry point
 ├── cli.py               # argparse CLI (run, fetch, providers, status)
+├── client.py            # DataClient read/sync facade, snapshots, quotes (see client.md)
 ├── config.py            # JSON config loading & .env discovery
 ├── runner.py            # DownloadRunner: refresh modes, cutoffs, shrink guard, concurrency
 ├── core/
-│   ├── base_provider.py # BaseProvider ABC (default_api_key_env, default_refresh_mode)
+│   ├── base_provider.py # BaseProvider ABC, get_quotes hook, QUOTE_COLUMNS / empty_quotes_frame
 │   ├── errors.py        # ProviderError structured exception
 │   ├── models.py        # Pydantic models, enums, validators, sha256_hash
 │   ├── registry.py      # ProviderRegistry auto-discovery (Python 3.10+ safe)
-│   └── storage.py       # DataStorage: FileLock, atomic writes, CSV tz round-tripping
+│   └── storage.py       # DataStorage: FileLock, atomic writes, CSV tz round-tripping; fsync_dir, open_synced
 ├── providers/
 │   ├── alpha_vantage.py
 │   ├── cftc_cot.py
@@ -26,7 +27,7 @@ src/finance_downloader/
 │   ├── us_treasury.py
 │   └── yahoo.py
 └── utils/
-    ├── clock.py         # Clock type alias, system_clock(), now_utc()
+    ├── clock.py         # Clock type alias, system_clock(), now_utc(), to_utc()
     ├── http.py          # register_secret, redact, redact_url, get, provider_retry
     ├── logging.py       # loguru setup with message/extra/exception redaction & diagnose=False
     └── rate_limiter.py  # Thread-safe interval RateLimiter
@@ -35,6 +36,8 @@ src/finance_downloader/
 ---
 
 ## 2. Programmatic Python Usage
+
+Applications that only read (and lazily sync) data should use [`DataClient`](client.md). The lower-level runner API below is for orchestrating full job runs.
 
 ```python
 from datetime import datetime, timezone

@@ -7,10 +7,11 @@ import json
 import os
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -149,8 +150,8 @@ def _apply_exclude_date(df: pd.DataFrame, exclude_date: date | None) -> pd.DataF
     return df[df.index.date < exclude_date]
 
 
-def _fsync_dir(dir_path: Path) -> None:
-    """Fsync a directory on POSIX systems to persist rename operations."""
+def fsync_dir(dir_path: Path) -> None:
+    """Fsync a directory on POSIX systems to persist rename and link operations."""
     if os.name != "posix":
         return
     try:
@@ -162,6 +163,15 @@ def _fsync_dir(dir_path: Path) -> None:
     except OSError:
         # Some filesystems do not support fsync on directories
         pass
+
+
+@contextmanager
+def open_synced(path: Path, mode: str = "wb", **kwargs: Any) -> Iterator[IO[Any]]:
+    """Open a file for writing and flush + fsync it before closing."""
+    with open(path, mode, **kwargs) as f:
+        yield f
+        f.flush()
+        os.fsync(f.fileno())
 
 
 class DataStorage:
@@ -241,15 +251,11 @@ class DataStorage:
         tmp_path = data_path.parent / f".{data_path.name}.{uuid.uuid4().hex}.tmp"
         try:
             if self.storage_format == StorageFormat.PARQUET:
-                with open(tmp_path, "wb") as f:
+                with open_synced(tmp_path, "wb") as f:
                     df.to_parquet(f, compression="snappy", index=True, engine="pyarrow")
-                    f.flush()
-                    os.fsync(f.fileno())
             else:
-                with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+                with open_synced(tmp_path, "w", newline="", encoding="utf-8") as f:
                     df.to_csv(f, index=True)
-                    f.flush()
-                    os.fsync(f.fileno())
             os.replace(tmp_path, data_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -261,10 +267,8 @@ class DataStorage:
         tmp_path = meta_path.parent / f".{meta_path.name}.{uuid.uuid4().hex}.tmp"
         try:
             payload = json.dumps(meta.model_dump(mode="json"), indent=2, default=str)
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            with open_synced(tmp_path, "w", encoding="utf-8") as f:
                 f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
             os.replace(tmp_path, meta_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -324,7 +328,7 @@ class DataStorage:
         self._atomic_write_meta(meta, meta_path)
 
         # 4. Fsync parent directory on POSIX
-        _fsync_dir(data_path.parent)
+        fsync_dir(data_path.parent)
 
         logger.debug(f"Wrote {len(df)} rows to {data_path}")
         return data_path
@@ -536,7 +540,7 @@ class DataStorage:
                 }
             )
             self._atomic_write_meta(updated, meta_path)
-            _fsync_dir(meta_path.parent)
+            fsync_dir(meta_path.parent)
 
     def write(
         self,

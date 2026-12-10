@@ -142,7 +142,7 @@ All classified failures raise `ProviderError(code, message, *, status=None, retr
 | `PARSE_ERROR` | Invalid JSON/CSV, `ContentDecodingError`, missing required fields, malformed/blank dates | No |
 | `PROVIDER_EMPTY` | Empty result returned in `full` refresh mode | No |
 | `REPLACE_GUARD` | `full` refresh refused because fetched rows < 50% of stored rows in window | No |
-| `NOT_CACHED` | Reserved for offline cache misses (`DataClient`, [v0.3](upgrade-spec-v0.3.md)) | No |
+| `NOT_CACHED` | `DataClient.get_series(..., refresh="never")` found no local data for the provider ([client guide](client.md)) | No |
 | `INTERNAL_ERROR` | Lock timeout, unreadable existing dataset file, or any unexpected exception | No |
 
 ### HTTP Helper (`utils/http.py`)

@@ -12,14 +12,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 import pandas as pd
+from loguru import logger
 from pydantic import BaseModel, field_validator
 
 from finance_downloader import __version__
 from finance_downloader.config import load_config
-from finance_downloader.core.base_provider import BaseProvider
+from finance_downloader.core.base_provider import BaseProvider, empty_quotes_frame
 from finance_downloader.core.models import (
     AppConfig,
     DataType,
@@ -30,13 +31,14 @@ from finance_downloader.core.models import (
     sha256_hash,
 )
 from finance_downloader.core.registry import ProviderRegistry
-from finance_downloader.core.storage import DataStorage, _fsync_dir, window_mask
-from finance_downloader.providers.eodhd import _empty_quotes_frame
+from finance_downloader.core.storage import DataStorage, fsync_dir, open_synced, window_mask
 from finance_downloader.runner import DownloadRunner
-from finance_downloader.utils.clock import Clock, now_utc, system_clock
+from finance_downloader.utils.clock import Clock, now_utc, system_clock, to_utc
+from finance_downloader.utils.http import redact
 
-_SNAPSHOT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_VALID_REFRESH_MODES = ("if_stale", "never", "always")
+RefreshPolicy = Literal["if_stale", "never", "always"]
+
+_SNAPSHOT_KEY_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 @dataclass(frozen=True)
@@ -90,18 +92,26 @@ class _SnapshotMetadata(BaseModel):
     @field_validator("fetched_at", "checked_at", "created_at", mode="after")
     @classmethod
     def _ensure_utc(cls, value: datetime | None) -> datetime | None:
-        if value is None:
-            return None
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
+        return None if value is None else to_utc(value)
 
 
 def _validate_snapshot_key(key: str) -> None:
-    if not isinstance(key, str) or not _SNAPSHOT_KEY_RE.match(key) or key in (".", ".."):
+    if not isinstance(key, str) or not _SNAPSHOT_KEY_RE.fullmatch(key) or key in (".", ".."):
         raise ValueError(
             f"Invalid snapshot key {key!r}: must match ^[A-Za-z0-9._-]+$ and not be '.' or '..'"
         )
+
+
+def _as_date(value: date | datetime | None, name: str) -> date | None:
+    """Accept date, datetime or pd.Timestamp for date-valued arguments."""
+    if value is None:
+        return None
+    # datetime (and pd.Timestamp) subclass date, so check it first.
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raise TypeError(f"{name} must be a date or datetime, got {type(value).__name__}")
 
 
 def _normalize_and_slice(
@@ -171,10 +181,8 @@ def _slice_bounds(df: pd.DataFrame, data_type: DataType) -> tuple[str | None, st
 
 
 def _write_temp_file(path: Path, data: bytes) -> None:
-    with open(path, "wb") as f:
+    with open_synced(path, "wb") as f:
         f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
 
 
 class DataClient:
@@ -197,7 +205,7 @@ class DataClient:
         )
         self._provider_lock = threading.Lock()
         self._dataset_locks_guard = threading.Lock()
-        self._dataset_locks: dict[tuple[str, str, str, DataType], threading.Lock] = {}
+        self._dataset_locks: dict[tuple[str, str, DataType], threading.Lock] = {}
 
     @classmethod
     def from_config(
@@ -223,10 +231,10 @@ class DataClient:
         with self._provider_lock:
             return self._registry.get_provider(provider, self.config.providers.get(provider))
 
-    def _get_dataset_lock(
-        self, provider: str, subdir: str, symbol: str, data_type: DataType
-    ) -> threading.Lock:
-        key = (provider, subdir, symbol, data_type)
+    def _get_dataset_lock(self, subdir: str, symbol: str, data_type: DataType) -> threading.Lock:
+        # Keyed like the storage path ({subdir}/{symbol}_{data_type}), not by provider,
+        # because two providers resolving to the same path share the same files.
+        key = (subdir, symbol, data_type)
         with self._dataset_locks_guard:
             lock = self._dataset_locks.get(key)
             if lock is None:
@@ -249,19 +257,24 @@ class DataClient:
             and job.data_type == data_type
             and symbol in job.symbols
         ]
+        if subdir is not None:
+            # An explicit subdir only borrows settings from a job writing to that subdir.
+            matches = [j for j in matches if j.output_subdir == subdir]
         if len(matches) > 1:
-            if subdir is None:
-                names = ", ".join(j.name for j in matches)
-                raise ValueError(
-                    f"Ambiguous config for ({provider}, {symbol}, {data_type.value}): "
-                    f"matched jobs [{names}]. Pass subdir= to disambiguate."
-                )
-            subdir_matches = [j for j in matches if j.output_subdir == subdir]
-            resolved = subdir_matches[0] if len(subdir_matches) == 1 else None
-            return subdir, resolved
-        if len(matches) == 1:
+            names = ", ".join(j.name for j in matches)
+            hint = (
+                "Pass subdir= to disambiguate."
+                if subdir is None
+                else "Jobs must not share provider, symbol, data type and output_subdir."
+            )
+            raise ValueError(
+                f"Ambiguous config for ({provider}, {symbol}, {data_type.value}"
+                + (f", subdir={subdir!r}" if subdir is not None else "")
+                + f"): matched jobs [{names}]. {hint}"
+            )
+        if matches:
             resolved = matches[0]
-            return (subdir if subdir is not None else resolved.output_subdir), resolved
+            return resolved.output_subdir, resolved
         return (subdir if subdir is not None else ""), None
 
     def _build_sync_job(
@@ -284,7 +297,8 @@ class DataClient:
                 updates["refresh_mode"] = refresh_mode
             if overlap_days is not None:
                 updates["overlap_days"] = overlap_days
-            return resolved_job.model_copy(update=updates)
+            # model_copy(update=...) skips validation; rebuild so overrides are checked.
+            return DownloadJob.model_validate({**resolved_job.model_dump(), **updates})
 
         kwargs: dict = {
             "name": f"client:{provider}:{symbol}",
@@ -327,6 +341,40 @@ class DataClient:
             error=error,
         )
 
+    def _read_dataset(
+        self, provider: str, symbol: str, data_type: DataType, subdir: str
+    ) -> tuple[pd.DataFrame, DownloadMetadata | None, str | None]:
+        """Read the stored dataset; data written by another provider is never returned.
+
+        Returns (df, meta, conflict) where conflict names the other provider, if any.
+        """
+        df, meta = self._storage.read_consistent(symbol, data_type.value, subdir)
+        if meta is not None and meta.provider != provider:
+            return pd.DataFrame(), None, meta.provider
+        return df, meta, None
+
+    def _error_frame(
+        self,
+        provider: str,
+        symbol: str,
+        data_type: DataType,
+        error_code: ErrorCode,
+        error: str,
+    ) -> SeriesFrame:
+        return SeriesFrame(
+            provider=provider,
+            symbol=symbol,
+            data_type=data_type,
+            df=pd.DataFrame(),
+            fetched_at=None,
+            checked_at=None,
+            last_data_date=None,
+            source_file_hash=None,
+            from_cache=True,
+            error_code=error_code,
+            error=error,
+        )
+
     def get_series(
         self,
         provider: str,
@@ -336,7 +384,7 @@ class DataClient:
         start: date | None = None,
         end: date | None = None,
         subdir: str | None = None,
-        refresh: Literal["if_stale", "never", "always"] = "if_stale",
+        refresh: RefreshPolicy = "if_stale",
         refresh_mode: RefreshMode | None = None,
         overlap_days: int | None = None,
         stale_before: date | None = None,
@@ -345,49 +393,60 @@ class DataClient:
         exclude_date: date | None = None,
     ) -> SeriesFrame:
         """Read a historical time series, syncing from the provider if needed."""
-        if refresh not in _VALID_REFRESH_MODES:
-            raise ValueError(
-                f"Invalid refresh={refresh!r}: expected one of {_VALID_REFRESH_MODES}"
-            )
+        valid_refresh = get_args(RefreshPolicy)
+        if refresh not in valid_refresh:
+            raise ValueError(f"Invalid refresh={refresh!r}: expected one of {valid_refresh}")
         if data_type == DataType.REALTIME_QUOTE:
             raise ValueError(
                 "DataType.REALTIME_QUOTE is not supported by get_series(); use get_quotes()"
             )
+        start = _as_date(start, "start")
+        end = _as_date(end, "end")
+        stale_before = _as_date(stale_before, "stale_before")
+        exclude_date = _as_date(exclude_date, "exclude_date")
         self._validate_provider_and_type(provider, data_type)
         effective_subdir, resolved_job = self._resolve_dataset(
             provider, symbol, data_type, subdir=subdir
         )
+        # Built up front so invalid overrides raise even when no sync is needed.
+        sync_job = self._build_sync_job(
+            provider,
+            symbol,
+            data_type,
+            effective_subdir,
+            resolved_job,
+            refresh_mode=refresh_mode,
+            overlap_days=overlap_days,
+        )
+        location = f"{effective_subdir or '.'}/{symbol}_{data_type.value}"
 
         if refresh == "never":
-            df, meta = self._storage.read_consistent(symbol, data_type.value, effective_subdir)
-            if meta is None and df.empty:
-                return SeriesFrame(
-                    provider=provider,
-                    symbol=symbol,
-                    data_type=data_type,
-                    df=pd.DataFrame(),
-                    fetched_at=None,
-                    checked_at=None,
-                    last_data_date=None,
-                    source_file_hash=None,
-                    from_cache=True,
-                    error_code=ErrorCode.NOT_CACHED,
-                    error=f"Dataset not cached locally: {provider}/{symbol}/{data_type.value}",
+            df, meta, conflict = self._read_dataset(provider, symbol, data_type, effective_subdir)
+            if meta is None or df.empty:
+                detail = f" (stored data belongs to provider '{conflict}')" if conflict else ""
+                return self._error_frame(
+                    provider,
+                    symbol,
+                    data_type,
+                    ErrorCode.NOT_CACHED,
+                    f"Dataset not cached locally: {provider}/{symbol}/{data_type.value}{detail}",
                 )
             return self._make_series_frame(
-                provider,
-                symbol,
-                data_type,
-                df,
-                meta,
-                start=start,
-                end=end,
-                from_cache=True,
+                provider, symbol, data_type, df, meta, start=start, end=end, from_cache=True
             )
 
-        dataset_lock = self._get_dataset_lock(provider, effective_subdir, symbol, data_type)
-        with dataset_lock:
-            df, meta = self._storage.read_consistent(symbol, data_type.value, effective_subdir)
+        with self._get_dataset_lock(effective_subdir, symbol, data_type):
+            df, meta, conflict = self._read_dataset(provider, symbol, data_type, effective_subdir)
+            if conflict is not None:
+                # Syncing would merge this provider's rows into another provider's file.
+                return self._error_frame(
+                    provider,
+                    symbol,
+                    data_type,
+                    ErrorCode.INTERNAL_ERROR,
+                    f"Stored dataset {location} belongs to provider '{conflict}', not "
+                    f"'{provider}'; pass a different subdir= to keep them apart",
+                )
             now = now_utc(self._clock)
 
             needs_sync = refresh == "always" or _is_stale(
@@ -402,6 +461,14 @@ class DataClient:
 
             if not needs_sync:
                 return self._make_series_frame(
+                    provider, symbol, data_type, df, meta, start=start, end=end, from_cache=True
+                )
+
+            # Instantiate the provider under the client lock so the runner reuses it.
+            try:
+                self._get_or_create_provider(provider)
+            except Exception as exc:
+                return self._make_series_frame(
                     provider,
                     symbol,
                     data_type,
@@ -410,38 +477,17 @@ class DataClient:
                     start=start,
                     end=end,
                     from_cache=True,
+                    error_code=ErrorCode.INTERNAL_ERROR,
+                    error=redact(f"Could not create provider '{provider}': {exc}"),
                 )
 
-            # Instantiate provider lazily under the client lock before running the job.
-            self._get_or_create_provider(provider)
-            sync_job = self._build_sync_job(
-                provider,
-                symbol,
-                data_type,
-                effective_subdir,
-                resolved_job,
-                refresh_mode=refresh_mode,
-                overlap_days=overlap_days,
-            )
             runner = DownloadRunner(self.config, self._registry, clock=self._clock)
             job_result = runner.run_job(sync_job, exclude_date=exclude_date)
             dl_res = job_result.results[0]
 
-            df_after, meta_after = self._storage.read_consistent(
-                symbol, data_type.value, effective_subdir
+            df_after, meta_after, _ = self._read_dataset(
+                provider, symbol, data_type, effective_subdir
             )
-            if dl_res.success:
-                return self._make_series_frame(
-                    provider,
-                    symbol,
-                    data_type,
-                    df_after,
-                    meta_after,
-                    start=start,
-                    end=end,
-                    from_cache=False,
-                )
-
             return self._make_series_frame(
                 provider,
                 symbol,
@@ -450,9 +496,9 @@ class DataClient:
                 meta_after,
                 start=start,
                 end=end,
-                from_cache=True,
-                error_code=dl_res.error_code,
-                error=dl_res.error,
+                from_cache=not dl_res.success,
+                error_code=None if dl_res.success else dl_res.error_code,
+                error=None if dl_res.success else dl_res.error,
             )
 
     def snapshot_to(
@@ -514,7 +560,7 @@ class DataClient:
                 parquet_path.unlink(missing_ok=True)
                 raise
 
-            _fsync_dir(out_dir)
+            fsync_dir(out_dir)
         finally:
             parquet_tmp.unlink(missing_ok=True)
             meta_tmp.unlink(missing_ok=True)
@@ -558,14 +604,22 @@ class DataClient:
         """Fetch live/delayed quotes directly from a provider supporting REALTIME_QUOTE."""
         self._validate_provider_and_type(provider, DataType.REALTIME_QUOTE)
         requested_at = now_utc(self._clock)
-        prov = self._get_or_create_provider(provider)
-        if not prov.is_available():
+
+        def failed(code: ErrorCode) -> QuoteFrame:
             return QuoteFrame(
                 provider=provider,
-                df=_empty_quotes_frame(),
+                df=empty_quotes_frame(),
                 requested_at=requested_at,
-                errors={sym: ErrorCode.PROVIDER_AUTH for sym in symbols},
+                errors={sym: code for sym in symbols},
             )
+
+        try:
+            prov = self._get_or_create_provider(provider)
+        except Exception as exc:
+            logger.error(redact(f"Could not create provider '{provider}': {exc}"))
+            return failed(ErrorCode.INTERNAL_ERROR)
+        if not prov.is_available():
+            return failed(ErrorCode.PROVIDER_AUTH)
         df, errors = prov.get_quotes(symbols)
         return QuoteFrame(
             provider=provider,

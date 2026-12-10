@@ -18,6 +18,27 @@ from finance_downloader.core.models import (
 )
 from finance_downloader.utils.http import register_secret
 
+# Column schema of the DataFrame returned by BaseProvider.get_quotes (index name "symbol").
+QUOTE_COLUMNS = [
+    "timestamp_utc",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "previous_close",
+    "change",
+    "change_pct",
+]
+
+
+def empty_quotes_frame() -> pd.DataFrame:
+    """Return an empty quotes DataFrame with the standard QUOTE_COLUMNS schema."""
+    df = pd.DataFrame({col: pd.Series(dtype="float64") for col in QUOTE_COLUMNS})
+    df["timestamp_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
+    df.index = pd.Index([], name="symbol", dtype="object")
+    return df
+
 
 class BaseProvider(ABC):
     """
@@ -99,7 +120,8 @@ class BaseProvider(ABC):
         """Fetch real-time (or delayed) quotes for symbols.
 
         Implemented only by providers that include DataType.REALTIME_QUOTE
-        in supported_data_types.
+        in supported_data_types. Returns a DataFrame indexed by requested symbol
+        with QUOTE_COLUMNS (see empty_quotes_frame) and a per-symbol error map.
         """
         raise NotImplementedError(f"Provider '{self.name}' does not implement get_quotes()")
 

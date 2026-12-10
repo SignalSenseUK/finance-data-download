@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -21,7 +22,7 @@ from finance_downloader import (
     RefreshMode,
     SeriesFrame,
 )
-from finance_downloader.core.base_provider import BaseProvider
+from finance_downloader.core.base_provider import QUOTE_COLUMNS, BaseProvider
 from finance_downloader.core.errors import ProviderError
 from finance_downloader.core.models import (
     AppConfig,
@@ -181,10 +182,13 @@ class TestDatasetResolutionAndValidation:
         assert calls[-1].output_subdir == "sub_b"
         assert client._storage.exists("DUP", "eod_prices", subdir="sub_b")
 
-        # Explicit subdir overrides even a unique match
+        # Explicit subdir overrides even a unique match; the job writing elsewhere
+        # does not lend its settings
         f_override = client.get_series("spy_res", "SPY", DataType.EOD_PRICES, subdir="custom_dir")
         assert not f_override.from_cache
         assert calls[-1].output_subdir == "custom_dir"
+        assert calls[-1].refresh_mode is None
+        assert calls[-1].overlap_days == 14
         assert client._storage.exists("SPY", "eod_prices", subdir="custom_dir")
 
 
@@ -456,12 +460,12 @@ class TestIndexCopyAndConcurrency:
         )
         assert list(frame.df.index) == ["2023-Q4", "2024-Q1"]
 
-    def test_concurrent_first_calls_create_one_provider_and_one_fetch(self, tmp_path):
+    @pytest.mark.parametrize("distinct_symbols", [False, True])
+    def test_concurrent_first_calls_create_one_provider(self, tmp_path, distinct_symbols):
         init_count = 0
         download_count = 0
         count_lock = threading.Lock()
         start_barrier = threading.Barrier(4, timeout=5)
-
         class ConcurrentProvider(BaseProvider):
             name = "conc_p"
             supported_data_types = [DataType.EOD_PRICES]
@@ -491,17 +495,20 @@ class TestIndexCopyAndConcurrency:
         frames: list[SeriesFrame] = []
         errors: list[Exception] = []
 
-        def worker():
+        def worker(symbol):
             try:
                 start_barrier.wait()
-                f = client.get_series("conc_p", "AAPL", DataType.EOD_PRICES)
+                f = client.get_series("conc_p", symbol, DataType.EOD_PRICES)
                 with count_lock:
                     frames.append(f)
             except Exception as exc:
                 with count_lock:
                     errors.append(exc)
 
-        threads = [threading.Thread(target=worker) for _ in range(4)]
+        # Distinct symbols use distinct dataset locks, so only the provider lock
+        # keeps the four threads from each creating a provider instance.
+        symbols = ["AAPL", "MSFT", "GOOG", "AMZN"] if distinct_symbols else ["AAPL"] * 4
+        threads = [threading.Thread(target=worker, args=(sym,)) for sym in symbols]
         for t in threads:
             t.start()
         for t in threads:
@@ -510,10 +517,13 @@ class TestIndexCopyAndConcurrency:
         assert not errors
         assert len(frames) == 4
         assert init_count == 1
-        assert download_count == 1
-        assert sum(1 for f in frames if not f.from_cache) == 1
-        assert sum(1 for f in frames if f.from_cache) == 3
-
+        if distinct_symbols:
+            assert download_count == 4
+            assert all(not f.from_cache for f in frames)
+        else:
+            assert download_count == 1
+            assert sum(1 for f in frames if not f.from_cache) == 1
+            assert sum(1 for f in frames if f.from_cache) == 3
 
 class TestSnapshots:
     def test_snapshot_roundtrip_immutability_isolation_and_tamper_detection(self, tmp_path):
@@ -575,7 +585,9 @@ class TestSnapshots:
         with pytest.raises(ValueError, match="hash mismatch"):
             client.load_snapshot(snap_dir, "aapl_slice-1.0")
 
-    @pytest.mark.parametrize("bad_key", ["", ".", "..", "../escape", "sub/key", "a b", "bad:key"])
+    @pytest.mark.parametrize(
+        "bad_key", ["", ".", "..", "../escape", "sub/key", "a b", "bad:key", "trailing\n"]
+    )
     def test_snapshot_rejects_invalid_keys(self, tmp_path, bad_key):
         client = DataClient(AppConfig(output_dir=str(tmp_path / "data")))
         dummy = SeriesFrame(
@@ -608,7 +620,7 @@ class TestSnapshots:
             from_cache=True,
         )
         snap_dir = tmp_path / "snaps"
-        real_link = __import__("os").link
+        real_link = os.link
         calls = 0
 
         def flaky_link(src, dst):
@@ -765,3 +777,264 @@ class TestGetQuotes:
         assert pd.isna(qf.df.loc["AAPL", "volume"])
         assert qf.df.loc["AAPL", "previous_close"] == 224.5
         assert qf.df.loc["AAPL", "change_pct"] == 0.89
+
+
+def _simple_provider(name: str, downloads: list, *, types=None, init_error=None):
+    class _P(BaseProvider):
+        supported_data_types = types or [DataType.EOD_PRICES]
+
+        def __init__(self, config=None):
+            if init_error is not None:
+                raise init_error
+            super().__init__(config)
+
+        def requires_api_key(self) -> bool:
+            return False
+
+        def download(self, job, start_override=None):
+            downloads.append(job)
+            return _eod_df(["2024-01-02", "2024-01-03"], [10.0, 11.0])
+
+        def get_last_available_date(self, symbol, data_type):
+            return None
+
+        def get_quotes(self, symbols):
+            raise AssertionError("not reached")
+
+    _P.name = name
+    return _P
+
+
+class TestEdgeCases:
+    def test_dataset_written_by_another_provider_is_never_returned_or_overwritten(
+        self, tmp_path
+    ):
+        t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
+        storage = DataStorage(tmp_path / "data", clock=lambda: t0)
+        storage.write(_eod_df(["2024-01-09"], [500.0]), "AAPL", "eod_prices", "yahoo")
+        downloads: list = []
+        client = _make_client_with_provider(
+            tmp_path, _simple_provider("other_p", downloads), clock=lambda: t0
+        )
+
+        offline = client.get_series("other_p", "AAPL", DataType.EOD_PRICES, refresh="never")
+        assert offline.df.empty
+        assert offline.error_code == ErrorCode.NOT_CACHED
+        assert "yahoo" in (offline.error or "")
+
+        for refresh in ("if_stale", "always"):
+            frame = client.get_series("other_p", "AAPL", DataType.EOD_PRICES, refresh=refresh)
+            assert frame.df.empty
+            assert frame.from_cache is True
+            assert frame.error_code == ErrorCode.INTERNAL_ERROR
+            assert "belongs to provider 'yahoo'" in (frame.error or "")
+        assert downloads == []
+        stored, meta = storage.read_consistent("AAPL", "eod_prices")
+        assert meta is not None and meta.provider == "yahoo"
+        assert list(stored["close"]) == [500.0]
+
+    def test_datetime_and_timestamp_arguments_are_coerced_to_dates(self, tmp_path):
+        t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
+        storage = DataStorage(tmp_path / "data", clock=lambda: t0)
+        storage.write(
+            _eod_df(["2024-01-02", "2024-01-03", "2024-01-04"], [1.0, 2.0, 3.0]),
+            "AAPL",
+            "eod_prices",
+            "yahoo",
+        )
+        client = DataClient(AppConfig(output_dir=str(tmp_path / "data")), clock=lambda: t0)
+        frame = client.get_series(
+            "yahoo",
+            "AAPL",
+            DataType.EOD_PRICES,
+            start=pd.Timestamp("2024-01-03 15:30"),
+            end=datetime(2024, 1, 3, 23, 59),
+            stale_before=datetime(2024, 1, 3, 0, 0),
+        )
+        assert frame.error_code is None
+        assert frame.from_cache is True
+        assert list(frame.df.index.date) == [date(2024, 1, 3)]
+        with pytest.raises(TypeError, match="start"):
+            client.get_series("yahoo", "AAPL", DataType.EOD_PRICES, start="2024-01-03")
+
+    def test_refresh_never_with_metadata_but_missing_data_is_not_cached(self, tmp_path):
+        t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
+        storage = DataStorage(tmp_path / "data", clock=lambda: t0)
+        storage.write(_eod_df(["2024-01-09"], [1.0]), "AAPL", "eod_prices", "yahoo")
+        storage.get_data_path("AAPL", "eod_prices").unlink()
+        client = DataClient(AppConfig(output_dir=str(tmp_path / "data")), clock=lambda: t0)
+        frame = client.get_series("yahoo", "AAPL", DataType.EOD_PRICES, refresh="never")
+        assert frame.df.empty
+        assert frame.error_code == ErrorCode.NOT_CACHED
+
+    def test_explicit_subdir_uses_only_jobs_writing_to_that_subdir(self, tmp_path):
+        downloads: list = []
+        provider_cls = _simple_provider("subdir_p", downloads)
+        base = {"provider": "subdir_p", "data_type": DataType.EOD_PRICES, "symbols": ["SPY"]}
+        jobs = [
+            DownloadJob(name="etf", output_subdir="etfs", overlap_days=30, **base),
+            DownloadJob(name="dup1", output_subdir="shared", **base),
+            DownloadJob(name="dup2", output_subdir="shared", **base),
+        ]
+        client = _make_client_with_provider(
+            tmp_path, provider_cls, jobs=jobs, clock=_fixed_clock(2024, 1, 10)
+        )
+        client.get_series("subdir_p", "SPY", DataType.EOD_PRICES, subdir="etfs")
+        assert downloads[-1].output_subdir == "etfs"
+        assert downloads[-1].overlap_days == 30
+        with pytest.raises(ValueError, match="Ambiguous.*dup1, dup2"):
+            client.get_series("subdir_p", "SPY", DataType.EOD_PRICES, subdir="shared")
+
+    def test_overlap_days_override_is_validated(self, tmp_path):
+        downloads: list = []
+        jobs = [
+            DownloadJob(
+                name="j",
+                provider="ov_p",
+                data_type=DataType.EOD_PRICES,
+                symbols=["SPY"],
+            )
+        ]
+        client = _make_client_with_provider(
+            tmp_path, _simple_provider("ov_p", downloads), jobs=jobs
+        )
+        for symbol in ("SPY", "UNLISTED"):
+            with pytest.raises(ValueError, match="overlap_days"):
+                client.get_series("ov_p", symbol, DataType.EOD_PRICES, overlap_days=-1)
+        assert downloads == []
+
+    def test_provider_construction_failure_returns_error_instead_of_raising(self, tmp_path):
+        t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
+        boom = RuntimeError("bad provider config")
+        provider_cls = _simple_provider(
+            "broken_p",
+            [],
+            types=[DataType.EOD_PRICES, DataType.REALTIME_QUOTE],
+            init_error=boom,
+        )
+        storage = DataStorage(tmp_path / "data", clock=lambda: t0 - timedelta(days=3))
+        storage.write(_eod_df(["2024-01-05"], [7.0]), "AAPL", "eod_prices", "broken_p")
+        client = _make_client_with_provider(tmp_path, provider_cls, clock=lambda: t0)
+
+        cached = client.get_series("broken_p", "AAPL", DataType.EOD_PRICES)
+        assert list(cached.df["close"]) == [7.0]
+        assert cached.from_cache is True
+        assert cached.error_code == ErrorCode.INTERNAL_ERROR
+        assert "bad provider config" in (cached.error or "")
+
+        missing = client.get_series("broken_p", "MSFT", DataType.EOD_PRICES)
+        assert missing.df.empty
+        assert missing.error_code == ErrorCode.INTERNAL_ERROR
+
+        qf = client.get_quotes("broken_p", ["AAPL", "MSFT"])
+        assert qf.df.empty
+        assert list(qf.df.columns) == QUOTE_COLUMNS
+        assert qf.errors == {"AAPL": ErrorCode.INTERNAL_ERROR, "MSFT": ErrorCode.INTERNAL_ERROR}
+
+
+def _eodhd_quote_client(tmp_path, monkeypatch, extra=None):
+    monkeypatch.setenv("EODHD_API_KEY", "eodhd_quotes_secret_456")
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "data"),
+        providers={"eodhd": ProviderConfig(extra=extra or {})},
+    )
+    return DataClient(cfg)
+
+
+def _json_response(url, payload):
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 200
+    resp.url = url
+    resp.headers = {}
+    resp.json.return_value = payload
+    return resp
+
+
+def _quote_item(code, timestamp=1733840400, close=101.0):
+    return {
+        "code": code,
+        "timestamp": timestamp,
+        "open": 100.0,
+        "high": 102.0,
+        "low": 99.0,
+        "close": close,
+        "volume": 1000,
+        "previousClose": 100.0,
+        "change": 1.0,
+        "change_p": 1.0,
+    }
+
+
+class TestEodhdQuoteEdgeCases:
+    def test_symbols_sharing_an_eodhd_code_are_requested_once_with_one_row_each(
+        self, tmp_path, monkeypatch
+    ):
+        client = _eodhd_quote_client(tmp_path, monkeypatch)
+        prov = client._get_or_create_provider("eodhd")
+        prov._session = MagicMock(spec=requests.Session)
+        seen: list[tuple[str, dict]] = []
+
+        def fake_get(url, params=None, **kwargs):
+            seen.append((url, dict(params or {})))
+            # A repeated item for the same code must not add extra rows
+            return _json_response(
+                url, [_quote_item("SPY.US"), _quote_item("SPY.US", close=999.0)]
+            )
+
+        prov._session.get.side_effect = fake_get
+        qf = client.get_quotes("eodhd", ["SPY", "SPY.US", "spy", "SPY"])
+        assert len(seen) == 1
+        assert seen[0][0].endswith("/real-time/SPY.US")
+        assert "s" not in seen[0][1]
+        assert qf.errors == {}
+        assert list(qf.df.index) == ["SPY", "SPY.US", "spy"]
+        assert list(qf.df["close"]) == [101.0, 101.0, 101.0]
+
+    @pytest.mark.parametrize(
+        "timestamp", [1733840400000, "1e20", "inf", float("inf"), -5, True]
+    )
+    def test_out_of_range_or_non_second_timestamps_become_nat(
+        self, tmp_path, monkeypatch, timestamp
+    ):
+        client = _eodhd_quote_client(tmp_path, monkeypatch)
+        prov = client._get_or_create_provider("eodhd")
+        prov._session = MagicMock(spec=requests.Session)
+        prov._session.get.return_value = _json_response(
+            "u", _quote_item("AAPL.US", timestamp=timestamp)
+        )
+        qf = client.get_quotes("eodhd", ["AAPL"])
+        assert qf.errors == {}
+        assert pd.isna(qf.df.loc["AAPL", "timestamp_utc"])
+        assert qf.df.loc["AAPL", "close"] == 101.0
+
+    @pytest.mark.parametrize("bad", [0, -1, True, "15", 2.5, None])
+    def test_invalid_realtime_batch_size_fails_at_provider_init(
+        self, tmp_path, monkeypatch, bad
+    ):
+        from finance_downloader.providers.eodhd import EodhdProvider
+
+        with pytest.raises(ValueError, match="realtime_batch_size"):
+            EodhdProvider(ProviderConfig(extra={"realtime_batch_size": bad}))
+        client = _eodhd_quote_client(tmp_path, monkeypatch, extra={"realtime_batch_size": bad})
+        qf = client.get_quotes("eodhd", ["AAPL"])
+        assert qf.errors == {"AAPL": ErrorCode.INTERNAL_ERROR}
+
+    def test_unexpected_batch_exception_is_logged_redacted(self, tmp_path, monkeypatch):
+        from loguru import logger
+
+        client = _eodhd_quote_client(tmp_path, monkeypatch)
+        prov = client._get_or_create_provider("eodhd")
+        prov._session = MagicMock(spec=requests.Session)
+        prov._session.get.side_effect = RuntimeError(
+            "socket blew up for api_token=eodhd_quotes_secret_456"
+        )
+        messages: list[str] = []
+        sink_id = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+        try:
+            qf = client.get_quotes("eodhd", ["AAPL", "MSFT"])
+        finally:
+            logger.remove(sink_id)
+        assert qf.errors == {"AAPL": ErrorCode.INTERNAL_ERROR, "MSFT": ErrorCode.INTERNAL_ERROR}
+        joined = "\n".join(messages)
+        assert "socket blew up" in joined
+        assert "eodhd_quotes_secret_456" not in joined

@@ -53,11 +53,12 @@ class DataClient:
 - **Dataset resolution:** callers name a dataset by `(provider, symbol, data_type)`. The client looks for a job in `config.jobs` with that provider and data type whose `symbols` contains the symbol. It then uses that job's `output_subdir` and refresh settings: `refresh_mode`, `overlap_days`, `lookback_days`, `lookahead_days`, `start_date`, `end_date`, the settle fields and `allow_shrink`. This removes the need for callers to know directory layouts.
   - No matching job: use subdir `""` and `DownloadJob` defaults.
   - More than one matching job: raise `ValueError` (the config is ambiguous).
-  - An explicit `subdir=` argument overrides resolution.
+  - An explicit `subdir=` argument sets the subdir. Only a matching job whose `output_subdir` equals it lends its settings; if none does, `DownloadJob` defaults apply, and if several do, raise `ValueError`.
+  - A stored dataset whose metadata names a different provider is never returned or overwritten for this provider (two providers resolving to the same path would otherwise mix rows).
 - **Programming errors:** an unknown provider, or a provider class that does not support the data type, raises `ValueError`. These are programming errors, not data errors.
 - **Thread safety:** the client is safe to use from several threads.
   - v0.2.0's storage lock serializes writes per dataset across processes, so the client is also safe to use while the overnight CLI run is in progress.
-  - The client SHOULD also hold an in-process lock per dataset key `(provider, subdir, symbol, data_type)` around the staleness check and sync. Two threads asking for the same stale dataset then make one fetch, not two.
+  - The client SHOULD also hold an in-process lock per dataset key `(subdir, symbol, data_type)`, matching the storage path, which does not include the provider around the staleness check and sync. Two threads asking for the same stale dataset then make one fetch, not two.
 
 ### 1.2 `SeriesFrame`
 

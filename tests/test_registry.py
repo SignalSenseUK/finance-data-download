@@ -6,6 +6,8 @@ from collections.abc import Callable
 from datetime import datetime
 from types import ModuleType
 
+import pytest
+
 from finance_downloader.core.base_provider import BaseProvider
 from finance_downloader.core.registry import ProviderRegistry, provider_classes
 from finance_downloader.providers.us_treasury import UsTreasuryProvider
@@ -29,8 +31,6 @@ def test_discovery_registers_all_bundled_providers():
 
 
 def test_get_provider_class_returns_class_without_instantiating():
-    import pytest
-
     reg = ProviderRegistry()
     reg.discover_providers()
     cls = reg.get_provider_class("treasury")

@@ -8,7 +8,7 @@
 |---|---|---|---|---|---|---|
 | `yahoo` | No | — | None | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` | `yfinance` + library retry |
 | `fred` | Optional (free) | `FRED_API_KEY` | 120/min (keyed) / 30/min (keyless) | `full` | `economic` | `utils/http.get` + `provider_retry` |
-| `eodhd` | Yes (free tier) | `EODHD_API_KEY` | 20/min | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` | `utils/http.get` + `provider_retry` |
+| `eodhd` | Yes (free tier) | `EODHD_API_KEY` | 20/min | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals`, `realtime_quote` (via `DataClient.get_quotes` only) | `utils/http.get` + `provider_retry` |
 | `alpha_vantage` | Yes (free tier) | `ALPHAVANTAGE_API_KEY` | 5/min | `incremental` | `eod_prices`, `economic` | `utils/http.get` + `provider_retry` |
 | `finnhub` | Yes (free tier) | `FINNHUB_API_KEY` | 60/min | `incremental` | `eod_prices`, `fundamentals` | `utils/http.get` + `provider_retry` |
 | `cftc` | Optional (free) | `CFTC_APP_TOKEN` | 60/min | `full` | `positioning` | `utils/http.get` + `provider_retry` |
@@ -70,7 +70,7 @@ In both modes, FRED's missing-value marker `.` is parsed as `NaN` and dropped. O
 
 - **Module:** [eodhd.py](../src/finance_downloader/providers/eodhd.py)
 - **API Key:** Required (`EODHD_API_KEY`)
-- **Data Types:** `eod_prices`, `dividends`, `splits`, `fundamentals`
+- **Data Types:** `eod_prices`, `dividends`, `splits`, `fundamentals`, `realtime_quote` (not valid in jobs; see below)
 - **Default Refresh Mode:** `incremental`
 - **Default Rate Limit:** 20 calls/minute (configurable via `rate_limit_per_minute`; note that EODHD's free plan also enforces a 20 calls/**day** limit that the per-minute limiter does not track)
 
@@ -81,6 +81,7 @@ Symbols follow `TICKER.EXCHANGE` format (e.g. `AAPL.US`, `VOD.LSE`, `BMW.XETRA`,
   - `dividends` (`div/{symbol}`): `amount`
   - `splits` (`splits/{symbol}`): `ratio`
   - `fundamentals` (`fundamentals/{symbol}`): quarterly Income Statement, Balance Sheet, and Cash Flow records
+  - `realtime_quote` (`real-time/{first}?s={rest}`): delayed quotes returned by [`DataClient.get_quotes`](client.md#5-real-time-quotes-get_quotes), never stored. Batches hold `extra["realtime_batch_size"]` symbols (positive integer, default `15`); an invalid value makes provider construction fail with `ValueError` (jobs then report `INTERNAL_ERROR`).
 - **Error classification:** HTTP `404` on symbol endpoints → `SYMBOL_UNKNOWN` (not retried); non-list JSON, missing `date` column, or invalid dates → `PARSE_ERROR`.
 - **Tip:** For ETFs/equities with dividends, configure `"refresh_mode": "full"` with `"lookback_days": 800` so ex-dividend restatements of `adjusted_close` propagate cleanly across your research window without losing older rows before the window.
 

@@ -8,7 +8,11 @@ import pandas as pd
 import requests
 from loguru import logger
 
-from finance_downloader.core.base_provider import BaseProvider
+from finance_downloader.core.base_provider import (
+    QUOTE_COLUMNS,
+    BaseProvider,
+    empty_quotes_frame,
+)
 from finance_downloader.core.errors import ProviderError
 from finance_downloader.core.models import DataType, DownloadJob, ErrorCode, ProviderConfig
 from finance_downloader.utils import http
@@ -17,24 +21,18 @@ from finance_downloader.utils.rate_limiter import RateLimiter
 
 BASE_URL = "https://eodhd.com/api"
 DEFAULT_REALTIME_BATCH_SIZE = 15
-QUOTE_COLUMNS = [
-    "timestamp_utc",
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "previous_close",
-    "change",
-    "change_pct",
-]
+# Quote timestamps are epoch seconds; anything above this (2100-01-01) is most likely
+# milliseconds or garbage and is treated as missing rather than misparsed.
+_MAX_QUOTE_EPOCH_SECONDS = 4_102_444_800
 
 
-def _empty_quotes_frame() -> pd.DataFrame:
-    df = pd.DataFrame({col: pd.Series(dtype="float64") for col in QUOTE_COLUMNS})
-    df["timestamp_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
-    df.index = pd.Index([], name="symbol", dtype="object")
-    return df
+def _realtime_batch_size(extra: dict) -> int:
+    value = extra.get("realtime_batch_size", DEFAULT_REALTIME_BATCH_SIZE)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"EODHD extra['realtime_batch_size'] must be a positive integer, got {value!r}"
+        )
+    return value
 
 
 def _parse_quote_float(value: object) -> float:
@@ -47,13 +45,13 @@ def _parse_quote_float(value: object) -> float:
 
 
 def _parse_quote_timestamp(value: object) -> pd.Timestamp:
-    if value is None or value == "" or value == "NA":
+    if value is None or value == "" or value == "NA" or isinstance(value, bool):
         return pd.NaT
     try:
         ts_int = int(float(value))  # type: ignore[arg-type]
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return pd.NaT
-    if ts_int <= 0:
+    if ts_int <= 0 or ts_int > _MAX_QUOTE_EPOCH_SECONDS:
         return pd.NaT
     return pd.Timestamp(ts_int, unit="s", tz="UTC")
 
@@ -80,6 +78,7 @@ class EodhdProvider(BaseProvider):
 
     def __init__(self, config: ProviderConfig | None = None) -> None:
         super().__init__(config)
+        self._realtime_batch_size = _realtime_batch_size(self.config.extra)
         self._session = requests.Session()
         self._limiter = RateLimiter(
             calls_per_minute=self.config.rate_limit_per_minute or 20
@@ -264,36 +263,36 @@ class EodhdProvider(BaseProvider):
     def get_quotes(self, symbols: list[str]) -> tuple[pd.DataFrame, dict[str, ErrorCode]]:
         """Fetch batched real-time (delayed) quotes from EODHD /real-time endpoint."""
         if not symbols:
-            return _empty_quotes_frame(), {}
+            return empty_quotes_frame(), {}
 
-        raw_batch_size = self.config.extra.get("realtime_batch_size", DEFAULT_REALTIME_BATCH_SIZE)
-        batch_size = int(raw_batch_size)
-        if batch_size < 1:
-            raise ValueError(f"realtime_batch_size must be >= 1, got {batch_size}")
+        # Several requested spellings (SPY, SPY.US, spy) can map to one EODHD code;
+        # request each code once and give every requested symbol one row.
+        code_to_symbols: dict[str, list[str]] = {}
+        for sym in dict.fromkeys(symbols):
+            code_to_symbols.setdefault(self._symbol(sym).upper(), []).append(sym)
+        unique_codes = list(code_to_symbols)
 
-        unique_symbols = list(dict.fromkeys(symbols))
         rows: list[dict] = []
         row_index: list[str] = []
         errors: dict[str, ErrorCode] = {}
+        batch_size = self._realtime_batch_size
 
-        for offset in range(0, len(unique_symbols), batch_size):
-            batch = unique_symbols[offset : offset + batch_size]
-            code_to_symbols: dict[str, list[str]] = {}
-            codes: list[str] = []
-            for sym in batch:
-                code = self._symbol(sym)
-                codes.append(code)
-                code_to_symbols.setdefault(code.upper(), []).append(sym)
+        for offset in range(0, len(unique_codes), batch_size):
+            codes = unique_codes[offset : offset + batch_size]
+            batch_symbols = [sym for code in codes for sym in code_to_symbols[code]]
 
             params = {"s": ",".join(codes[1:])} if len(codes) > 1 else {}
             try:
                 data = self._get(f"real-time/{codes[0]}", params)
             except ProviderError as exc:
-                for sym in batch:
+                for sym in batch_symbols:
                     errors[sym] = exc.code
                 continue
-            except Exception:
-                for sym in batch:
+            except Exception as exc:
+                logger.warning(
+                    redact(f"EODHD real-time batch starting at {codes[0]} failed: {exc!r}")
+                )
+                for sym in batch_symbols:
                     errors[sym] = ErrorCode.INTERNAL_ERROR
                 continue
 
@@ -302,63 +301,52 @@ class EodhdProvider(BaseProvider):
             elif isinstance(data, list):
                 items = data
             else:
-                for sym in batch:
+                for sym in batch_symbols:
                     errors[sym] = ErrorCode.PARSE_ERROR
                 continue
 
-            seen_symbols: set[str] = set()
+            batch_codes = set(codes)
+            seen_codes: set[str] = set()
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 raw_code = str(item.get("code", "")).upper()
-                matched_syms = code_to_symbols.get(raw_code)
-                if not matched_syms:
+                if raw_code not in batch_codes or raw_code in seen_codes:
                     continue
+                seen_codes.add(raw_code)
 
                 ts_utc = _parse_quote_timestamp(item.get("timestamp"))
-                open_v = _parse_quote_float(item.get("open"))
-                high_v = _parse_quote_float(item.get("high"))
-                low_v = _parse_quote_float(item.get("low"))
-                close_v = _parse_quote_float(item.get("close"))
-                vol_v = _parse_quote_float(item.get("volume"))
-                prev_v = _parse_quote_float(item.get("previousClose"))
-                chg_v = _parse_quote_float(item.get("change"))
-                chg_p = _parse_quote_float(item.get("change_p"))
-
-                all_prices_na = all(
-                    pd.isna(v) for v in (open_v, high_v, low_v, close_v, prev_v)
-                )
-                for sym in matched_syms:
-                    seen_symbols.add(sym)
-                    if all_prices_na and pd.isna(ts_utc):
+                row = {
+                    "timestamp_utc": ts_utc,
+                    "open": _parse_quote_float(item.get("open")),
+                    "high": _parse_quote_float(item.get("high")),
+                    "low": _parse_quote_float(item.get("low")),
+                    "close": _parse_quote_float(item.get("close")),
+                    "volume": _parse_quote_float(item.get("volume")),
+                    "previous_close": _parse_quote_float(item.get("previousClose")),
+                    "change": _parse_quote_float(item.get("change")),
+                    "change_pct": _parse_quote_float(item.get("change_p")),
+                }
+                price_keys = ("open", "high", "low", "close", "previous_close")
+                if pd.isna(ts_utc) and all(pd.isna(row[k]) for k in price_keys):
+                    for sym in code_to_symbols[raw_code]:
                         errors[sym] = ErrorCode.SYMBOL_UNKNOWN
-                        continue
+                    continue
+                for sym in code_to_symbols[raw_code]:
                     row_index.append(sym)
-                    rows.append(
-                        {
-                            "timestamp_utc": ts_utc,
-                            "open": open_v,
-                            "high": high_v,
-                            "low": low_v,
-                            "close": close_v,
-                            "volume": vol_v,
-                            "previous_close": prev_v,
-                            "change": chg_v,
-                            "change_pct": chg_p,
-                        }
-                    )
+                    rows.append(dict(row))
 
-            for sym in batch:
-                if sym not in seen_symbols and sym not in errors:
-                    errors[sym] = ErrorCode.SYMBOL_UNKNOWN
+            for code in codes:
+                if code not in seen_codes:
+                    for sym in code_to_symbols[code]:
+                        errors[sym] = ErrorCode.SYMBOL_UNKNOWN
 
         if not rows:
-            return _empty_quotes_frame(), errors
+            return empty_quotes_frame(), errors
 
         df = pd.DataFrame(rows, index=pd.Index(row_index, name="symbol"))
         df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True)
         return df[QUOTE_COLUMNS], errors
-
     def get_last_available_date(self, symbol: str, data_type: DataType) -> date | None:
         try:
             eodhd_sym = self._symbol(symbol)
