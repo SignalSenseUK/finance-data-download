@@ -138,9 +138,10 @@ Prints symbol, provider, data type, row count, and last observation date for eve
 Schedule jobs **after** the target market's `settle_after` time so the settled-bar cutoff includes the completed session rather than dropping it:
 
 ```cron
-# Example: run Tuesday–Saturday at 00:30 EET/EEST (17:30–18:30 America/New_York),
-# after the 17:00 ET US equity/Treasury close and Friday 15:30 ET CFTC release.
-30 0 * * 2-6 /path/to/venv/bin/finance-download run --config /path/to/config.json >> /var/log/finance-download.log 2>&1
+# Example for a host in America/New_York: run Monday–Friday at 18:30, after the
+# 17:00 ET settle time and the Friday 15:30 ET CFTC release. On hosts in other
+# timezones, convert the time (and shift the weekdays if it falls after midnight).
+30 18 * * 1-5 /path/to/venv/bin/finance-download run --config /path/to/config.json >> /var/log/finance-download.log 2>&1
 ```
 
 Re-runs are idempotent thanks to per-dataset locking and atomic writes.

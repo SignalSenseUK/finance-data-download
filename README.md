@@ -23,7 +23,7 @@ A modular, configuration-driven Python tool for downloading financial and macroe
 | [CLI Reference](docs/cli.md) | `run`, `fetch`, `providers`, and `status` flags, examples, exit codes, and cron scheduling |
 | [Developer & Contributor Guide](docs/development.md) | Architecture, programmatic Python usage, adding new providers, testing conventions, and CI matrix |
 
-*Design specifications:* [v0.2.0 Upgrade Spec — Part A (Core, Storage, Providers)](docs/upgrade-spec-v0.2.md) · [Part B (DataClient, Calendar, Quotes, Ops)](docs/upgrade-spec-v0.2-part-b.md)
+*Design specifications:* [v0.2.0 Upgrade Spec — Part A (Core, Storage, Providers)](docs/upgrade-spec-v0.2.md) · [v0.3.0 Spec (DataClient, Calendar, Quotes, Ops)](docs/upgrade-spec-v0.3.md)
 
 ---
 

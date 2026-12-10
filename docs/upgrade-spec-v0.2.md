@@ -3,16 +3,16 @@
 **Repository:** `SignalSenseUK/finance-data-download` (`finance-downloader`)
 **Target version:** `0.2.0`
 **Revised:** 2026-12-08 (supersedes the original single-document draft)
-**Primary consumer:** `market-briefing` (v1.2.0) and general quantitative research workflows
-**Companion document:** [Part B — DataClient, Economic Calendar, Real-Time Quotes, Ops](upgrade-spec-v0.2-part-b.md)
-**Status:** Part A was released on its own as `0.2.0` (2026-12-10; see `CHANGELOG.md`). Part B targets `0.3.0`.
+**Primary use:** quantitative research workflows and applications that need a local, revision-safe store of market and macro data
+**Follow-up:** [v0.3 specification — DataClient, Economic Calendar, Real-Time Quotes, Ops](upgrade-spec-v0.3.md) (formerly Part B)
+**Status:** Part A was released on its own as `0.2.0` (2026-12-10; see `CHANGELOG.md`). The former Part B is now the [v0.3 specification](upgrade-spec-v0.3.md).
 
 **Goal:** Evolve `finance-downloader` from a serial CLI download script into a revision-safe, atomic, multi-provider historical data warehouse with a typed Python access layer (`DataClient`).
 
 The work is split into two documents:
 
 - **Part A (this document, PRs 1–3)** covers the storage engine, refresh semantics, error handling, provider hardening, and the two new free providers. It can be implemented directly.
-- **Part B (PRs 4–6)** covers `DataClient`, the economic calendar, real-time quotes, the overnight manifest, scheduling, and release. Part B depends on Part A's storage and metadata contracts and must not start until PR 1 is merged.
+- **Part B (PRs 4–6)**, now the separate [v0.3 specification](upgrade-spec-v0.3.md), covers `DataClient`, the economic calendar, real-time quotes, the overnight manifest, scheduling, and release. Part B depends on Part A's storage and metadata contracts and must not start until PR 1 is merged.
 
 Words in capitals (MUST, MUST NOT, SHOULD) are normative.
 
@@ -30,9 +30,9 @@ Words in capitals (MUST, MUST NOT, SHOULD) are normative.
 - Standardized `adjusted_close` column across all price providers.
 - New providers: CFTC Commitments of Traders (`cftc`) and US Treasury par yield curve (`treasury`).
 
-**In scope for Part B (now targeting v0.3.0):** `DataClient`, `snapshot_to`, economic calendar (Finnhub/EODHD), EODHD batched real-time quotes, `configs/macro_briefing.json`, `launchd` schedule, release.
+**In scope for Part B (now targeting v0.3.0):** `DataClient`, `snapshot_to`, economic calendar (Finnhub/EODHD), EODHD batched real-time quotes, an example overnight manifest, an example `launchd` schedule, release.
 
-**Out of scope:** ephemeral news scraping (`investingLive`, RSS), LLM extraction, and browser-spoofed TradingView scanners. These stay in `market-briefing`.
+**Out of scope:** ephemeral news scraping (`investingLive`, RSS), LLM extraction, and browser-spoofed TradingView scanners. They belong in downstream applications.
 
 ### 1.1 Compatibility policy
 
@@ -341,7 +341,7 @@ All three MUST emit `open, high, low, close, volume, adjusted_close` (whichever 
 - `name = "treasury"`, `supported_data_types = [DataType.YIELD_CURVE]`, `requires_api_key() = False`. The only valid symbol is `"yield_curve"`; anything else → `SYMBOL_UNKNOWN`.
 - **Request per calendar year:** `GET https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{YYYY}/all?type=daily_treasury_yield_curve&field_tdr_date_value={YYYY}&page&_format=csv`.
 - **Years fetched:** every year from `start.year` to `end.year` inclusive, where `start` is the fetch-window start (§3.2) and `end` is `job.end_date` or today. If there is no start (first download with no `start_date`/`lookback_days`), use 1 January of `today.year - 2`.
-- **404 handling:** a 404 is never retried. If it is for the current year and today is on or before 10 January (no data published yet), treat that year as empty. Any other 404 → `ProviderError(PROVIDER_HTTP, status=404)` immediately, failing the symbol so callers can fall back (for example, `market-briefing` to EODHD yields). Requests for future years return 404 (checked 2026-12-08), which is why `end` is capped at today.
+- **404 handling:** a 404 is never retried. If it is for the current year and today is on or before 10 January (no data published yet), treat that year as empty. Any other 404 → `ProviderError(PROVIDER_HTTP, status=404)` immediately, failing the symbol so callers can fall back (for example, to EODHD yields). Requests for future years return 404 (checked 2026-12-08), which is why `end` is capped at today.
 - **Parsing:** `Date` is `MM/DD/YYYY`. Rows arrive newest first; sort ascending. Values are percent floats.
 - **Column mapping:** the set of tenors changes over time. 2019 files have 12 tenors; 2026 files add `1.5 Month` and `4 Mo` (checked 2026-12-08). Normalize every header with the pattern `^(\d+(?:\.\d+)?) (Mo|Month|Yr|Year)$` to `m{n}` or `y{n}`, replacing `.` with `_`:
   `1 Mo→m1, 1.5 Month→m1_5, 2 Mo→m2, 3 Mo→m3, 4 Mo→m4, 6 Mo→m6, 1 Yr→y1, 2 Yr→y2, 3 Yr→y3, 5 Yr→y5, 7 Yr→y7, 10 Yr→y10, 20 Yr→y20, 30 Yr→y30`.

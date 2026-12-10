@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [0.2.0] - 2026-12-10
 
-This release implements Part A of the [v0.2 upgrade specification](docs/upgrade-spec-v0.2.md): refresh modes, atomic storage, classified errors, provider hardening, and two new free providers. Part B (`DataClient`, economic calendar, real-time quotes, scheduling) is planned for 0.3.0.
+This release implements Part A of the [v0.2 upgrade specification](docs/upgrade-spec-v0.2.md): refresh modes, atomic storage, classified errors, provider hardening, and two new free providers. `DataClient`, the economic calendar, real-time quotes and scheduling are planned for 0.3.0 ([v0.3 specification](docs/upgrade-spec-v0.3.md)).
 
 ### Breaking changes
 
