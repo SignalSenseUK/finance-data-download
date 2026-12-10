@@ -856,6 +856,17 @@ class TestEdgeCases:
         assert list(frame.df.index.date) == [date(2024, 1, 3)]
         with pytest.raises(TypeError, match="start"):
             client.get_series("yahoo", "AAPL", DataType.EOD_PRICES, start="2024-01-03")
+        for kwarg in ("start", "end", "stale_before", "exclude_date"):
+            with pytest.raises(ValueError, match=f"{kwarg}.*NaT"):
+                client.get_series("yahoo", "AAPL", DataType.EOD_PRICES, **{kwarg: pd.NaT})
+
+    def test_dataset_lock_normalizes_equivalent_paths(self, tmp_path):
+        client = DataClient(AppConfig(output_dir=str(tmp_path / "data")))
+        lock_a = client._get_dataset_lock("etfs", "AAPL.US", DataType.EOD_PRICES)
+        lock_b = client._get_dataset_lock("./etfs/", "AAPL.US", DataType.EOD_PRICES)
+        lock_c = client._get_dataset_lock("etfs", "AAPL_US", DataType.EOD_PRICES)
+        assert lock_a is lock_b
+        assert lock_a is lock_c
 
     def test_refresh_never_with_metadata_but_missing_data_is_not_cached(self, tmp_path):
         t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
@@ -1006,6 +1017,18 @@ class TestEodhdQuoteEdgeCases:
         assert qf.errors == {}
         assert pd.isna(qf.df.loc["AAPL", "timestamp_utc"])
         assert qf.df.loc["AAPL", "close"] == 101.0
+
+    @pytest.mark.parametrize("bad_num", [True, False, "inf", "-inf", float("inf"), float("-inf")])
+    def test_bool_and_non_finite_quote_floats_become_nan(self, tmp_path, monkeypatch, bad_num):
+        client = _eodhd_quote_client(tmp_path, monkeypatch)
+        prov = client._get_or_create_provider("eodhd")
+        prov._session = MagicMock(spec=requests.Session)
+        prov._session.get.return_value = _json_response(
+            "u", _quote_item("AAPL.US", close=bad_num)
+        )
+        qf = client.get_quotes("eodhd", ["AAPL"])
+        assert qf.errors == {}
+        assert pd.isna(qf.df.loc["AAPL", "close"])
 
     @pytest.mark.parametrize("bad", [0, -1, True, "15", 2.5, None])
     def test_invalid_realtime_batch_size_fails_at_provider_init(

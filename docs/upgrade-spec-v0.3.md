@@ -58,7 +58,7 @@ class DataClient:
 - **Programming errors:** an unknown provider, or a provider class that does not support the data type, raises `ValueError`. These are programming errors, not data errors.
 - **Thread safety:** the client is safe to use from several threads.
   - v0.2.0's storage lock serializes writes per dataset across processes, so the client is also safe to use while the overnight CLI run is in progress.
-  - The client SHOULD also hold an in-process lock per dataset key `(subdir, symbol, data_type)`, matching the storage path, which does not include the provider around the staleness check and sync. Two threads asking for the same stale dataset then make one fetch, not two.
+  - The client SHOULD also hold an in-process lock per dataset key `(subdir, symbol, data_type)` (matching the storage path, which does not include the provider) around the staleness check and sync. Two threads asking for the same stale dataset then make one fetch, not two.
 
 ### 1.2 `SeriesFrame`
 

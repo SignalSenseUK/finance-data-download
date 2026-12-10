@@ -106,6 +106,8 @@ def _as_date(value: date | datetime | None, name: str) -> date | None:
     """Accept date, datetime or pd.Timestamp for date-valued arguments."""
     if value is None:
         return None
+    if value is pd.NaT:
+        raise ValueError(f"{name} must not be NaT")
     # datetime (and pd.Timestamp) subclass date, so check it first.
     if isinstance(value, datetime):
         return value.date()
@@ -205,7 +207,7 @@ class DataClient:
         )
         self._provider_lock = threading.Lock()
         self._dataset_locks_guard = threading.Lock()
-        self._dataset_locks: dict[tuple[str, str, DataType], threading.Lock] = {}
+        self._dataset_locks: dict[Path, threading.Lock] = {}
 
     @classmethod
     def from_config(
@@ -232,9 +234,9 @@ class DataClient:
             return self._registry.get_provider(provider, self.config.providers.get(provider))
 
     def _get_dataset_lock(self, subdir: str, symbol: str, data_type: DataType) -> threading.Lock:
-        # Keyed like the storage path ({subdir}/{symbol}_{data_type}), not by provider,
-        # because two providers resolving to the same path share the same files.
-        key = (subdir, symbol, data_type)
+        # Keyed by the resolved storage path ({subdir}/{sanitized_symbol}_{data_type}),
+        # not by provider, so any two calls targeting the same files share one lock.
+        key = self._storage.get_data_path(symbol, data_type.value, subdir).resolve()
         with self._dataset_locks_guard:
             lock = self._dataset_locks.get(key)
             if lock is None:

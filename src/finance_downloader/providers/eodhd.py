@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import date
 
 import pandas as pd
@@ -36,12 +37,13 @@ def _realtime_batch_size(extra: dict) -> int:
 
 
 def _parse_quote_float(value: object) -> float:
-    if value is None or value == "" or value == "NA":
+    if value is None or value == "" or value == "NA" or isinstance(value, bool):
         return float("nan")
     try:
-        return float(value)  # type: ignore[arg-type]
+        parsed = float(value)  # type: ignore[arg-type]
     except (ValueError, TypeError):
         return float("nan")
+    return parsed if math.isfinite(parsed) else float("nan")
 
 
 def _parse_quote_timestamp(value: object) -> pd.Timestamp:
@@ -347,6 +349,7 @@ class EodhdProvider(BaseProvider):
         df = pd.DataFrame(rows, index=pd.Index(row_index, name="symbol"))
         df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True)
         return df[QUOTE_COLUMNS], errors
+
     def get_last_available_date(self, symbol: str, data_type: DataType) -> date | None:
         try:
             eodhd_sym = self._symbol(symbol)
