@@ -247,6 +247,24 @@ def test_empty_result_for_well_formed_symbol_is_symbol_unknown():
     assert exc_info.value.code == ErrorCode.SYMBOL_UNKNOWN
 
 
+def test_contract_code_with_plus_is_accepted():
+    fixture = _load_fixture("cftc_tff_13874A.json")
+    provider = CftcCotProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    provider._session.get.return_value = _mock_json_response(fixture)
+
+    job = DownloadJob(
+        name="plus",
+        provider="cftc",
+        data_type=DataType.POSITIONING,
+        symbols=[f"{TFF_DATASET_ID}:13874+"],
+    )
+    provider.download(job)
+
+    params = provider._session.get.call_args_list[0].kwargs["params"]
+    assert "cftc_contract_market_code='13874+'" in params["$where"]
+
+
 def test_missing_required_source_field_is_parse_error():
     fixture = _load_fixture("cftc_tff_13874A.json")
     broken = dict(fixture[0])

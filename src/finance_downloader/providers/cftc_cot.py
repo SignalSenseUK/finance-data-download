@@ -28,7 +28,8 @@ PAGE_SIZE = 1000
 TFF_DATASET_ID = "gpe5-46if"
 DISAGG_DATASET_ID = "72hh-3qpy"
 
-_CODE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# '+' appears in consolidated market codes such as 13874+ (S&P 500 Consolidated).
+_CODE_RE = re.compile(r"^[A-Za-z0-9_+-]+$")
 
 # (group_prefix, long_source_field, short_source_field)
 _DATASET_SPECS: dict[str, dict] = {
@@ -74,9 +75,6 @@ class CftcCotProvider(BaseProvider):
 
     def requires_api_key(self) -> bool:
         return False
-
-    def is_available(self) -> bool:
-        return True
 
     def default_refresh_mode(self, data_type: DataType) -> RefreshMode:
         return RefreshMode.FULL

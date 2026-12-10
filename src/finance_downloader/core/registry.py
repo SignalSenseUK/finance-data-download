@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -13,6 +14,24 @@ from finance_downloader.core.models import DataType, ProviderConfig
 
 if TYPE_CHECKING:
     pass
+
+
+def provider_classes(module: ModuleType) -> list[type[BaseProvider]]:
+    """Named BaseProvider subclasses defined or imported in a module."""
+    found = []
+    for attr_name in dir(module):
+        attr = getattr(module, attr_name)
+        if not isinstance(attr, type):
+            continue
+        try:
+            is_provider = issubclass(attr, BaseProvider)
+        except TypeError:
+            # On Python 3.10, aliases such as Callable[[], datetime] pass isinstance(x, type)
+            # but are rejected by issubclass.
+            continue
+        if is_provider and attr is not BaseProvider and attr.name:
+            found.append(attr)
+    return found
 
 
 class ProviderRegistry:
@@ -41,16 +60,8 @@ class ProviderRegistry:
         for _importer, modname, _ispkg in pkgutil.iter_modules(providers_pkg.__path__):
             try:
                 module = importlib.import_module(f"finance_downloader.providers.{modname}")
-                # Find all BaseProvider subclasses in the module
-                for attr_name in dir(module):
-                    attr = getattr(module, attr_name)
-                    if (
-                        isinstance(attr, type)
-                        and issubclass(attr, BaseProvider)
-                        and attr is not BaseProvider
-                        and attr.name  # skip abstract classes without a name
-                    ):
-                        self.register(attr)
+                for provider_cls in provider_classes(module):
+                    self.register(provider_cls)
             except Exception as e:
                 logger.warning(f"Failed to load provider module '{modname}': {e}")
 

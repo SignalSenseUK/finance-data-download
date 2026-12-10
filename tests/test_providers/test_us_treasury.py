@@ -19,6 +19,7 @@ from finance_downloader.core.models import (
     RefreshMode,
 )
 from finance_downloader.core.registry import ProviderRegistry
+from finance_downloader.providers import us_treasury
 from finance_downloader.providers.us_treasury import (
     TREASURY_CSV_BASE,
     UsTreasuryProvider,
@@ -28,9 +29,10 @@ from finance_downloader.utils.logging import setup_logging
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
 
-def _fixed_clock(year: int, month: int, day: int, hour: int = 23):
-    dt = datetime(year, month, day, hour, 0, tzinfo=timezone.utc)
-    return lambda: dt
+def _freeze_today(monkeypatch, year: int, month: int, day: int) -> None:
+    monkeypatch.setattr(
+        UsTreasuryProvider, "_today", staticmethod(lambda tz_name: date(year, month, day))
+    )
 
 
 def _mock_csv_response(text: str, status_code: int = 200, url: str = ""):
@@ -55,11 +57,12 @@ def test_provider_metadata_and_discovery():
     assert "treasury" in {p["name"] for p in reg.list_providers()}
 
 
-def test_2019_and_2026_recorded_fixtures_concatenate_with_aligned_columns():
+def test_2019_and_2026_recorded_fixtures_concatenate_with_aligned_columns(monkeypatch):
     csv_2019 = (FIXTURES / "treasury_2019.csv").read_text(encoding="utf-8")
     csv_2026 = (FIXTURES / "treasury_2026.csv").read_text(encoding="utf-8")
 
-    provider = UsTreasuryProvider(clock=_fixed_clock(2026, 12, 9))
+    _freeze_today(monkeypatch, 2026, 12, 9)
+    provider = UsTreasuryProvider()
     provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
     provider._session = MagicMock(spec=requests.Session)
 
@@ -117,7 +120,7 @@ def test_2019_and_2026_recorded_fixtures_concatenate_with_aligned_columns():
     assert row_2026["y10"] == pytest.approx(5.01)
 
 
-def test_unknown_header_dropped_with_warning():
+def test_unknown_header_dropped_with_warning(monkeypatch):
     csv_with_extra = (
         'Date,"1 Mo","Mystery Tenor","10 Yr"\n'
         "12/08/2026,4.29,9.99,5.01\n"
@@ -126,7 +129,8 @@ def test_unknown_header_dropped_with_warning():
     captured: list[str] = []
     sink_id = logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
     try:
-        provider = UsTreasuryProvider(clock=_fixed_clock(2026, 12, 9))
+        _freeze_today(monkeypatch, 2026, 12, 9)
+        provider = UsTreasuryProvider()
         provider._session = MagicMock(spec=requests.Session)
         provider._session.get.return_value = _mock_csv_response(csv_with_extra)
 
@@ -145,8 +149,9 @@ def test_unknown_header_dropped_with_warning():
     assert any("Mystery Tenor" in line for line in captured)
 
 
-def test_404_not_retried_and_raises_provider_http():
-    provider = UsTreasuryProvider(clock=_fixed_clock(2026, 6, 15))
+def test_404_not_retried_and_raises_provider_http(monkeypatch):
+    _freeze_today(monkeypatch, 2026, 6, 15)
+    provider = UsTreasuryProvider()
     provider._session = MagicMock(spec=requests.Session)
     provider._session.get.return_value = _mock_csv_response(
         "Not Found", status_code=404, url=f"{TREASURY_CSV_BASE}/2026/all"
@@ -168,9 +173,10 @@ def test_404_not_retried_and_raises_provider_http():
     assert provider._session.get.call_count == 1
 
 
-def test_early_january_404_for_current_year_returns_empty_and_after_jan_10_fails():
+def test_early_january_404_for_current_year_returns_empty_and_after_jan_10_fails(monkeypatch):
     # On Jan 5: 404 for current year (2026) is treated as empty
-    provider_jan5 = UsTreasuryProvider(clock=_fixed_clock(2026, 1, 5))
+    _freeze_today(monkeypatch, 2026, 1, 5)
+    provider_jan5 = UsTreasuryProvider()
     provider_jan5._session = MagicMock(spec=requests.Session)
     provider_jan5._session.get.return_value = _mock_csv_response(
         "Not Found", status_code=404, url=f"{TREASURY_CSV_BASE}/2026/all"
@@ -187,7 +193,8 @@ def test_early_january_404_for_current_year_returns_empty_and_after_jan_10_fails
     assert provider_jan5._session.get.call_count == 1
 
     # On Jan 11: 404 for current year raises PROVIDER_HTTP immediately
-    provider_jan11 = UsTreasuryProvider(clock=_fixed_clock(2026, 1, 11))
+    _freeze_today(monkeypatch, 2026, 1, 11)
+    provider_jan11 = UsTreasuryProvider()
     provider_jan11._session = MagicMock(spec=requests.Session)
     provider_jan11._session.get.return_value = _mock_csv_response(
         "Not Found", status_code=404, url=f"{TREASURY_CSV_BASE}/2026/all"
@@ -199,8 +206,9 @@ def test_early_january_404_for_current_year_returns_empty_and_after_jan_10_fails
     assert provider_jan11._session.get.call_count == 1
 
 
-def test_default_start_two_years_back_and_future_end_capped_at_today():
-    provider = UsTreasuryProvider(clock=_fixed_clock(2026, 6, 15))
+def test_default_start_two_years_back_and_future_end_capped_at_today(monkeypatch):
+    _freeze_today(monkeypatch, 2026, 6, 15)
+    provider = UsTreasuryProvider()
     provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
     provider._session = MagicMock(spec=requests.Session)
     provider._session.get.return_value = _mock_csv_response("")
@@ -237,3 +245,52 @@ def test_invalid_symbol_is_symbol_unknown():
 
     assert exc_info.value.code == ErrorCode.SYMBOL_UNKNOWN
     provider._session.get.assert_not_called()
+
+
+def test_today_uses_settle_timezone(monkeypatch):
+    # 03:00 UTC on Jan 1 is still Dec 31 in New York.
+    monkeypatch.setattr(
+        us_treasury, "system_clock", lambda: datetime(2027, 1, 1, 3, 0, tzinfo=timezone.utc)
+    )
+    assert UsTreasuryProvider._today("America/New_York") == date(2026, 12, 31)
+    assert UsTreasuryProvider._today("UTC") == date(2027, 1, 1)
+
+
+def test_blank_date_row_is_parse_error(monkeypatch):
+    _freeze_today(monkeypatch, 2026, 12, 9)
+    csv_text = 'Date,"1 Mo","10 Yr"\n12/08/2026,4.29,5.01\n,4.30,5.02\n'
+    provider = UsTreasuryProvider()
+    provider._session = MagicMock(spec=requests.Session)
+    provider._session.get.return_value = _mock_csv_response(csv_text)
+
+    job = DownloadJob(
+        name="yc",
+        provider="treasury",
+        data_type=DataType.YIELD_CURVE,
+        symbols=["yield_curve"],
+        start_date=date(2026, 12, 1),
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        provider.download(job)
+    assert exc_info.value.code == ErrorCode.PARSE_ERROR
+    assert "blank Date" in str(exc_info.value)
+
+
+def test_last_available_date_falls_back_to_previous_year(monkeypatch):
+    _freeze_today(monkeypatch, 2027, 1, 2)
+    provider = UsTreasuryProvider()
+    provider._limiter.acquire = lambda: None  # type: ignore[method-assign]
+    provider._session = MagicMock(spec=requests.Session)
+
+    def _side_effect(url, **kwargs):
+        if "/2027/all" in url:
+            return _mock_csv_response("Not Found", status_code=404, url=url)
+        return _mock_csv_response('Date,"10 Yr"\n12/31/2026,5.01\n12/30/2026,5.00\n', url=url)
+
+    provider._session.get.side_effect = _side_effect
+
+    assert provider.get_last_available_date("yield_curve", DataType.YIELD_CURVE) == date(
+        2026, 12, 31
+    )
+    requested = [call.args[0] for call in provider._session.get.call_args_list]
+    assert requested == [f"{TREASURY_CSV_BASE}/2027/all", f"{TREASURY_CSV_BASE}/2026/all"]

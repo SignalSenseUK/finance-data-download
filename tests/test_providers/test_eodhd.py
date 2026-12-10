@@ -237,3 +237,18 @@ def test_api_key_env_defaults_when_config_omits_it(monkeypatch):
 
     monkeypatch.delenv("EODHD_API_KEY")
     assert not EodhdProvider(config=ProviderConfig()).is_available()
+
+
+def test_empty_api_key_env_reports_disabled_key(monkeypatch):
+    monkeypatch.setenv("EODHD_API_KEY", "eodhd_should_be_ignored_1")
+    setup_logging("WARNING")
+    captured: list[str] = []
+    sink_id = logger.add(lambda msg: captured.append(str(msg)), level="WARNING")
+    try:
+        available = EodhdProvider(config=ProviderConfig(api_key_env="")).is_available()
+    finally:
+        logger.remove(sink_id)
+
+    assert not available
+    assert any("api_key_env is empty" in line for line in captured)
+    assert not any("$ " in line for line in captured)

@@ -20,8 +20,9 @@ from finance_downloader.core.models import (
     ProviderConfig,
     RefreshMode,
 )
+from finance_downloader.core.storage import window_mask
 from finance_downloader.utils import http
-from finance_downloader.utils.clock import Clock, now_utc, system_clock
+from finance_downloader.utils.clock import now_utc, system_clock
 from finance_downloader.utils.http import provider_retry, redact
 from finance_downloader.utils.rate_limiter import RateLimiter
 
@@ -33,6 +34,8 @@ VALID_SYMBOL = "yield_curve"
 
 _TENOR_HEADER_RE = re.compile(r"^(\d+(?:\.\d+)?) (Mo|Month|Yr|Year)$")
 _EARLY_JAN_MAX_DAY = 10
+# Treasury publishes on New York business days; used where no job settle_tz is available.
+_TREASURY_TZ = "America/New_York"
 
 
 def _normalize_tenor_header(header: str) -> str | None:
@@ -63,14 +66,8 @@ class UsTreasuryProvider(BaseProvider):
     name = "treasury"
     supported_data_types = [DataType.YIELD_CURVE]
 
-    def __init__(
-        self,
-        config: ProviderConfig | None = None,
-        *,
-        clock: Clock = system_clock,
-    ) -> None:
+    def __init__(self, config: ProviderConfig | None = None) -> None:
         super().__init__(config)
-        self._clock = clock
         self._session = requests.Session()
         self._limiter = RateLimiter(
             calls_per_minute=self.config.rate_limit_per_minute or 30
@@ -79,8 +76,9 @@ class UsTreasuryProvider(BaseProvider):
     def requires_api_key(self) -> bool:
         return False
 
-    def is_available(self) -> bool:
-        return True
+    @staticmethod
+    def _today(tz_name: str) -> date:
+        return now_utc(system_clock).astimezone(ZoneInfo(tz_name)).date()
 
     def default_refresh_mode(self, data_type: DataType) -> RefreshMode:
         return RefreshMode.ROLLING_OVERLAP
@@ -135,6 +133,12 @@ class UsTreasuryProvider(BaseProvider):
                 f"Treasury CSV for {year} has invalid dates: {exc}",
                 retryable=False,
             ) from None
+        if dates.isna().any():
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                f"Treasury CSV for {year} has rows with a blank Date",
+                retryable=False,
+            )
 
         cols: dict[str, pd.Series] = {}
         for col in raw.columns:
@@ -168,7 +172,7 @@ class UsTreasuryProvider(BaseProvider):
                 retryable=False,
             )
 
-        today = now_utc(self._clock).astimezone(ZoneInfo(job.settle_tz)).date()
+        today = self._today(job.settle_tz)
         start = start_override or job.start_date or date(today.year - 2, 1, 1)
         end = min(job.end_date, today) if job.end_date is not None else today
 
@@ -205,18 +209,20 @@ class UsTreasuryProvider(BaseProvider):
         combined = combined.sort_index()
         ordered_cols = sorted(combined.columns, key=_tenor_sort_key)
         combined = combined[ordered_cols]
-        combined = combined[(combined.index.date >= start) & (combined.index.date <= end)]
-        return combined
+        return combined[window_mask(combined, start, end)]
 
     def get_last_available_date(self, symbol: str, data_type: DataType) -> date | None:
         if symbol != VALID_SYMBOL or data_type != DataType.YIELD_CURVE:
             return None
-        try:
-            today = now_utc(self._clock).date()
-            csv_text = self._fetch_year_csv(today.year)
-            df = self._parse_year_csv(csv_text, today.year)
+        today = self._today(_TREASURY_TZ)
+        # Early in January the current year has no rows yet (or returns 404), so the latest
+        # published date is in the previous year.
+        for year in (today.year, today.year - 1):
+            try:
+                df = self._parse_year_csv(self._fetch_year_csv(year), year)
+            except Exception as e:
+                logger.debug(f"Could not get Treasury yield curve dates for {year}: {e}")
+                continue
             if not df.empty:
                 return df.index.max().date()
-        except Exception as e:
-            logger.debug(f"Could not get last date for Treasury yield curve: {e}")
         return None

@@ -52,10 +52,16 @@ class BaseProvider(ABC):
     def is_available(self) -> bool:
         """Check if this provider is properly configured and available."""
         if self.requires_api_key() and not self._api_key:
-            logger.warning(
-                f"Provider '{self.name}' requires API key via "
-                f"${self.config.api_key_env} but it is not set"
-            )
+            if self.config.api_key_env:
+                logger.warning(
+                    f"Provider '{self.name}' requires API key via "
+                    f"${self.config.api_key_env} but it is not set"
+                )
+            else:
+                logger.warning(
+                    f"Provider '{self.name}' requires an API key, but api_key_env is empty "
+                    "in its config (the key is disabled)"
+                )
             return False
         return True
 

@@ -262,7 +262,7 @@ The message MUST already be redacted when the exception is constructed. `utils/h
 
 ## 5. Provider Changes
 
-**API key variable:** `BaseProvider` gains a class attribute `default_api_key_env: str | None`. When the `ProviderConfig` passed in does not set `api_key_env` (including `fetch`, which passes `ProviderConfig()`, and config entries such as `"fred": {}`), the provider uses this default. `eodhd`, `fred`, `finnhub`, `alpha_vantage` and `databento` set it to their documented variable.
+**API key variable:** `BaseProvider` gains a class attribute `default_api_key_env: str | None`. When the `ProviderConfig` passed in does not set `api_key_env` (including `fetch`, which passes `ProviderConfig()`, and config entries such as `"fred": {}`), the provider uses this default. `eodhd`, `fred`, `finnhub`, `alpha_vantage` and `databento` set it to their documented variable. Setting `api_key_env` to an empty string disables the key: the provider ignores its default variable, a provider that requires a key reports itself unavailable with a warning that the key is disabled, and `fred` falls back to keyless mode.
 
 ### 5.1 Column standardization (`eodhd`, `yahoo`, `alpha_vantage`)
 
@@ -304,7 +304,7 @@ All three MUST emit `open, high, low, close, volume, adjusted_close` (whichever 
 ### 6.1 `providers/cftc_cot.py` (free)
 
 - `name = "cftc"`, `supported_data_types = [DataType.POSITIONING]`, `requires_api_key() = False`. If `CFTC_APP_TOKEN` is set, send it as the `X-App-Token` header and register it as a secret.
-- **Symbol format:** `<dataset_id>:<cftc_contract_market_code>`. Supported datasets:
+- **Symbol format:** `<dataset_id>:<cftc_contract_market_code>`. The code may contain letters, digits, `_`, `-` and `+` (CFTC uses codes such as `13874+`); anything else → `SYMBOL_UNKNOWN`. Supported datasets:
   - `gpe5-46if`: Traders in Financial Futures (TFF), futures only.
   - `72hh-3qpy`: Disaggregated, futures only.
   - Any other dataset ID → `ProviderError(SYMBOL_UNKNOWN)`.
@@ -333,7 +333,7 @@ All three MUST emit `open, high, low, close, volume, adjusted_close` (whichever 
 
   `release_date_est` is the usual Friday release. Holiday weeks are released later, so research code that needs point-in-time correctness MUST treat it as an estimate. A missing required source field → `PARSE_ERROR`.
 - Default refresh mode: `FULL` (§3.2). With no start date this re-fetches the whole history every run, which is cheap and captures CFTC corrections.
-- Example contract codes from the original draft: TFF `13874A` (E-mini S&P 500, verified), `043602` (10-year note), `099741` (EUR), `097741` (JPY); Disaggregated `088691` (gold, verified), `067651` (WTI). The unverified codes MUST be checked when fixtures are recorded in PR 3.
+- Example contract codes: TFF `13874A` (E-mini S&P 500), `043602` (10-year note), `099741` (EUR), `097741` (JPY); Disaggregated `088691` (gold), `067651` (WTI). All six were checked against live responses on 2026-12-09 and download correctly.
 
 ### 6.2 `providers/us_treasury.py` (free)
 
