@@ -1,191 +1,129 @@
 # Finance Data Download
 
-A modular, configuration-driven Python tool for downloading financial market data from multiple providers. Designed for scheduled runs with revision-safe refresh modes, atomic locked storage, and classified error handling.
+A modular, configuration-driven Python tool for downloading financial and macroeconomic time series from multiple providers into an atomic, revision-safe Parquet/CSV data store.
 
-## Features
+## Highlights
 
-- **9 data providers** with a plugin architecture for easy extension
-- **JSON configuration** for defining download jobs and provider settings
-- **Refresh modes & settled-bar cutoff** — `incremental`, `rolling_overlap`, and `full` window refreshes with timezone-aware settlement cutoffs
-- **Atomic, locked storage** — per-dataset `FileLock`, temp-file + `fsync` + `os.replace`, and UTC provenance metadata sidecars
-- **Provider-level concurrency** — runs independent provider groups concurrently while serializing calls per provider
-- **Classified errors & secret redaction** — status-aware retries (`429`/`5xx`/timeouts only) for EODHD, FRED, Finnhub, Alpha Vantage, CFTC and US Treasury (Yahoo, Databento and SEC EDGAR keep their existing retries), and automatic API-key redaction in errors and logs
-- **CLI with 4 subcommands** — `run`, `fetch`, `providers`, `status`
-- **Parquet and CSV** output formats
+- **9 auto-discovered providers:** Yahoo Finance, FRED (keyed JSON + keyless CSV), EODHD, Alpha Vantage, Finnhub, CFTC Commitments of Traders, US Treasury par yield curve, Databento, and SEC EDGAR.
+- **Revision-safe refresh modes & settled-bar cutoff:** `incremental`, `rolling_overlap`, and `full` window refreshes with a 50% shrink guard and timezone-aware settlement cutoffs (`America/New_York` 17:00 default; `"24:00"` UTC for 24/7 markets).
+- **Atomic, locked storage:** Cross-platform per-dataset `FileLock`, temp-file + `fsync` + `os.replace` (data published before metadata), POSIX directory `fsync`, damaged-file protection, and UTC schema-v2 provenance sidecars.
+- **International & DST-safe CSV/Parquet storage:** Preserves IANA timezones (`index_tz`) across DST transitions for non-US positive-UTC exchanges as well as US markets.
+- **Classified errors, retries & secret redaction:** Structured `ProviderError` / `ErrorCode`, status-aware retries (`429` with `Retry-After` cap, `5xx`, timeouts/chunked errors) for EODHD, FRED, Finnhub, Alpha Vantage, CFTC, and US Treasury (Yahoo, Databento, and SEC EDGAR keep their existing retries), and automatic API-key redaction in errors, tracebacks, and logs (`diagnose=False`).
+- **Provider-level concurrency:** Runs independent provider groups concurrently via `ThreadPoolExecutor` (`max_workers`) while serializing calls per provider and preserving config order.
+
+---
+
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [Configuration & Refresh Semantics](docs/configuration.md) | JSON config schema, `.env` & `default_api_key_env` rules, `incremental` / `rolling_overlap` / `full` modes, shrink guard, settled-bar cutoff, concurrency |
+| [Providers Reference](docs/providers.md) | Detailed guide for all 9 providers, symbol formats (including CFTC `<dataset>:<code>` and Treasury `yield_curve`), output schemas, rate limits, and error quirks |
+| [Storage, Metadata & Error Handling](docs/storage-and-errors.md) | Atomic write protocol, `DataStorage` API, CSV timezone/DST round-tripping, v2 metadata sidecar schema, `ErrorCode` table, retries, and secret redaction |
+| [CLI Reference](docs/cli.md) | `run`, `fetch`, `providers`, and `status` flags, examples, exit codes, and cron scheduling |
+| [Developer & Contributor Guide](docs/development.md) | Architecture, programmatic Python usage, adding new providers, testing conventions, and CI matrix |
+
+*Design specifications:* [v0.2.0 Upgrade Spec — Part A (Core, Storage, Providers)](docs/upgrade-spec-v0.2.md) · [Part B (DataClient, Calendar, Quotes, Ops)](docs/upgrade-spec-v0.2-part-b.md)
+
+---
 
 ## Supported Providers
 
 | Provider | API Key | Default Refresh Mode | Data Types |
 |---|---|---|---|
-| **Yahoo Finance** (`yahoo`) | No | `incremental` | EOD prices, dividends, splits, fundamentals |
-| **FRED** (`fred`) | Optional (free) | `full` | Economic indicators (800k+ series; keyless CSV or keyed JSON API) |
-| **EODHD** (`eodhd`) | Free tier | `incremental` | EOD prices, dividends, splits, fundamentals |
-| **Databento** (`databento`) | Paid ($125 free) | `incremental` | EOD/intraday OHLCV for futures & equities |
-| **Alpha Vantage** (`alpha_vantage`) | Free tier | `incremental` | EOD prices, economic indicators |
-| **Finnhub** (`finnhub`) | Free tier | `incremental` | EOD prices, fundamentals |
-| **SEC EDGAR** (`sec_edgar`) | No | `incremental` | Company financial filings (10-K, 10-Q) |
-| **CFTC COT** (`cftc`) | Optional (`CFTC_APP_TOKEN`) | `full` | Weekly Commitments of Traders positioning (TFF & Disaggregated) |
-| **US Treasury** (`treasury`) | No | `rolling_overlap` | Daily Treasury par yield curve (`yield_curve`) |
+| **Yahoo Finance** (`yahoo`) | No | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` |
+| **FRED** (`fred`) | Optional (`FRED_API_KEY`) | `full` | `economic` (keyed JSON or keyless CSV) |
+| **EODHD** (`eodhd`) | Required (`EODHD_API_KEY`) | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` |
+| **Alpha Vantage** (`alpha_vantage`) | Required (`ALPHAVANTAGE_API_KEY`) | `incremental` | `eod_prices`, `economic` |
+| **Finnhub** (`finnhub`) | Required (`FINNHUB_API_KEY`) | `incremental` | `eod_prices`, `fundamentals` |
+| **CFTC COT** (`cftc`) | Optional (`CFTC_APP_TOKEN`) | `full` | `positioning` (TFF & Disaggregated) |
+| **US Treasury** (`treasury`) | No | `rolling_overlap` | `yield_curve` (`yield_curve` symbol) |
+| **Databento** (`databento`) | Required (`DATABENTO_API_KEY`) | `incremental` | `eod_prices`, `intraday` |
+| **SEC EDGAR** (`sec_edgar`) | No (`SEC_EDGAR_USER_AGENT`) | `incremental` | `filings` (10-K, 10-Q) |
+
+---
 
 ## Breaking Changes in v0.2.0
 
-- **Price column rename (`adj_close` → `adjusted_close`):** Price files written by `eodhd`, `yahoo`, and `alpha_vantage` now emit `adjusted_close` instead of `adj_close`. `DataStorage.read()` renames legacy `adj_close` columns on the fly so callers reading through the library are unaffected; scripts opening Parquet/CSV files directly will see `adjusted_close` after the first v0.2.0 write.
+- **Price column rename (`adj_close` → `adjusted_close`):** Price files written by `eodhd`, `yahoo`, and `alpha_vantage` now emit `adjusted_close` instead of `adj_close`. `DataStorage.read()` and merges normalize legacy `adj_close` columns on the fly so library readers are unaffected; external scripts opening Parquet/CSV files directly will see `adjusted_close` after the first v0.2 write.
+
+---
 
 ## Installation
 
-```bash
-pip install -e .
+Requires Python **3.10+**.
 
-# With dev dependencies
+```bash
+# Using uv (recommended)
+uv sync
+
+# With dev tools (pytest, pytest-cov, ruff)
+uv sync --extra dev
+
+# Or with pip
+pip install -e .
 pip install -e ".[dev]"
+
+# Optional provider extras
+pip install -e ".[databento]"
 ```
+
+---
 
 ## Quick Start
 
-### 1. Set up API keys
+### 1. Configure environment variables (optional for free providers)
 
 ```bash
 cp .env.example .env
-# Edit .env with your API keys (FRED works without a key via CSV, or faster with FRED_API_KEY)
-source .env  # or use direnv / dotenv
+# Edit .env with keys for any keyed providers you use.
+# Yahoo, FRED (keyless CSV), CFTC, US Treasury, and SEC EDGAR work without API keys.
 ```
 
-### 2. Run from a config file
+`finance-download run` auto-loads `.env` from the config directory or working directory; `finance-download fetch` reads keys automatically from each provider's default environment variable.
+
+### 2. Run jobs from a config file
 
 ```bash
 finance-download run --config configs/example_config.json
 ```
 
-### 3. Ad-hoc download
+### 3. Run ad-hoc fetches
 
 ```bash
-# Download Apple and Microsoft daily prices via Yahoo Finance
-finance-download fetch --provider yahoo --symbols AAPL MSFT --data-type eod_prices --start-date 2020-01-01
+# Daily equities via Yahoo Finance
+finance-download fetch -p yahoo -s AAPL MSFT -t eod_prices --start-date 2020-01-01
 
-# Re-fetch a rolling 14-day overlap window to pick up bar revisions
-finance-download fetch --provider eodhd --symbols SPY.US --data-type eod_prices --refresh-mode rolling_overlap --overlap-days 14
+# Rolling 14-day overlap via EODHD
+finance-download fetch -p eodhd -s SPY.US GLD.US -t eod_prices \
+  --refresh-mode rolling_overlap --overlap-days 14
 
-# Download GDP data from FRED (works with or without FRED_API_KEY)
-finance-download fetch --provider fred --symbols GDP UNRATE --data-type economic
+# Macro indicators via FRED (keyless CSV or keyed JSON)
+finance-download fetch -p fred -s GDP PAYEMS DGS10 -t economic
+
+# Weekly CFTC Commitments of Traders (E-mini S&P 500 + Gold)
+finance-download fetch -p cftc -s gpe5-46if:13874A 72hh-3qpy:088691 -t positioning
+
+# US Treasury daily par yield curve
+finance-download fetch -p treasury -s yield_curve -t yield_curve --overlap-days 30
 ```
 
-### 4. List providers
+### 4. Inspect providers and local datasets
 
 ```bash
 finance-download providers
-```
-
-### 5. Check download status
-
-```bash
 finance-download status --output-dir ./data
 ```
 
-## Configuration
+---
 
-Create a JSON config file (see `configs/example_config.json`):
-
-```json
-{
-  "output_dir": "./data",
-  "storage_format": "parquet",
-  "log_level": "INFO",
-  "max_workers": 4,
-  "providers": {
-    "yahoo": {},
-    "fred": { "api_key_env": "FRED_API_KEY" }
-  },
-  "jobs": [
-    {
-      "name": "us_equities",
-      "provider": "yahoo",
-      "data_type": "eod_prices",
-      "symbols": ["AAPL", "MSFT"],
-      "start_date": "2020-01-01",
-      "refresh_mode": "rolling_overlap",
-      "overlap_days": 14,
-      "exclude_partial_today": true,
-      "settle_tz": "America/New_York",
-      "settle_after": "17:00",
-      "output_subdir": "equities/eod"
-    }
-  ]
-}
-```
-
-### Refresh Modes and Settled-Bar Cutoff
-
-Each job accepts optional refresh settings (existing v0.1 configs remain valid without edits):
-
-- **`refresh_mode`:** `incremental` (fetch from `last_data_date + 1 day` and upsert), `rolling_overlap` (re-fetch `overlap_days` behind `last_data_date` and upsert to capture bar revisions), or `full` (re-fetch `[start_date, end_date]` and atomically replace rows inside that window, protected by a 50% shrink guard unless `allow_shrink: true`). When omitted, the provider's default mode is used (`full` for FRED and CFTC, `rolling_overlap` for US Treasury, `incremental` for others).
-- **`lookback_days`:** When `start_date` is unset, fetch from `today - lookback_days` (in `settle_tz`).
-- **`exclude_partial_today` (default `true`), `settle_tz` (default `"America/New_York"`), `settle_after` (default `"17:00"`):** For daily settled types (`eod_prices`, `yield_curve`), drops today's partial bar when running before `settle_after` in `settle_tz`. Use `"24:00"` with `"UTC"` for 24/7 markets like crypto.
-- **`max_workers` (top-level, default `4`):** Maximum concurrent provider groups; set to `1` for strictly serial execution.
-
-## Scheduling with Cron
+## Testing & Linting
 
 ```bash
-# Run weekdays at 6 PM (after US market close)
-0 18 * * 1-5 /path/to/venv/bin/finance-download run --config /path/to/config.json >> /var/log/finance-download.log 2>&1
-```
-
-## Adding a New Provider
-
-1. Create a new file in `src/finance_downloader/providers/`
-2. Subclass `BaseProvider`:
-
-```python
-from finance_downloader.core.base_provider import BaseProvider
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig
-
-class MyProvider(BaseProvider):
-    name = "my_provider"
-    supported_data_types = [DataType.EOD_PRICES]
-
-    def download(self, job, start_override=None):
-        # Your download logic here
-        return df
-
-    def get_last_available_date(self, symbol, data_type):
-        return None
-```
-
-3. The provider is automatically discovered — no registration code needed.
-
-## Project Structure
-
-```
-src/finance_downloader/
-├── cli.py               # CLI entry point
-├── config.py            # Config loading
-├── runner.py            # Job orchestration, refresh modes, concurrency
-├── core/
-│   ├── base_provider.py # Abstract base class
-│   ├── errors.py        # Classified ProviderError
-│   ├── models.py        # Pydantic data models
-│   ├── registry.py      # Auto-discovery registry
-│   └── storage.py       # Atomic locked Parquet/CSV + UTC metadata
-├── providers/
-│   ├── yahoo.py         # Yahoo Finance
-│   ├── fred.py          # FRED (keyed JSON + keyless CSV)
-│   ├── eodhd.py         # EODHD
-│   ├── databento.py     # Databento
-│   ├── alpha_vantage.py # Alpha Vantage
-│   ├── finnhub.py       # Finnhub
-│   ├── sec_edgar.py     # SEC EDGAR
-│   ├── cftc_cot.py      # CFTC Commitments of Traders
-│   └── us_treasury.py   # US Treasury daily par yield curve
-└── utils/
-    ├── clock.py         # Injectable UTC clock helpers
-    ├── http.py          # Classified HTTP get, retries, secret redaction
-    ├── logging.py       # loguru config with redaction patcher
-    └── rate_limiter.py  # Token-bucket rate limiter
-```
-
-## Testing
-
-```bash
-uv run pytest
+uv run pytest -v
 uv run pytest --cov=finance_downloader
 uv run ruff check
+
+# Optional live-API integration tests (requires network & API keys)
+uv run pytest -m integration tests/test_integration/ -v
 ```
