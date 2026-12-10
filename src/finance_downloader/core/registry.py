@@ -65,6 +65,15 @@ class ProviderRegistry:
             except Exception as e:
                 logger.warning(f"Failed to load provider module '{modname}': {e}")
 
+    def get_provider_class(self, name: str) -> type[BaseProvider]:
+        """Return the registered provider class by name without instantiating it."""
+        if name not in self._providers:
+            available = ", ".join(sorted(self._providers.keys()))
+            raise ValueError(
+                f"Unknown provider '{name}'. Available providers: {available}"
+            )
+        return self._providers[name]
+
     def get_provider(
         self, name: str, config: ProviderConfig | None = None
     ) -> BaseProvider:
@@ -72,13 +81,8 @@ class ProviderRegistry:
         if name in self._instances:
             return self._instances[name]
 
-        if name not in self._providers:
-            available = ", ".join(sorted(self._providers.keys()))
-            raise ValueError(
-                f"Unknown provider '{name}'. Available providers: {available}"
-            )
-
-        instance = self._providers[name](config=config)
+        provider_cls = self.get_provider_class(name)
+        instance = provider_cls(config=config)
         self._instances[name] = instance
         return instance
 

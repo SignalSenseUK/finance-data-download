@@ -17,6 +17,7 @@ A modular, configuration-driven Python tool for downloading financial and macroe
 
 | Guide | Contents |
 |---|---|
+| [Python `DataClient` Guide](docs/client.md) | Typed read/sync facade (`SeriesFrame`), staleness rules, offline mode, immutable snapshots (`snapshot_to` / `load_snapshot`), and real-time quotes (`get_quotes`) |
 | [Configuration & Refresh Semantics](docs/configuration.md) | JSON config schema, `.env` & `default_api_key_env` rules, `incremental` / `rolling_overlap` / `full` modes, shrink guard, settled-bar cutoff, concurrency |
 | [Providers Reference](docs/providers.md) | Detailed guide for all 9 providers, symbol formats (including CFTC `<dataset>:<code>` and Treasury `yield_curve`), output schemas, rate limits, and error quirks |
 | [Storage, Metadata & Error Handling](docs/storage-and-errors.md) | Atomic write protocol, `DataStorage` API, CSV timezone/DST round-tripping, v2 metadata sidecar schema, `ErrorCode` table, retries, and secret redaction |
@@ -33,7 +34,7 @@ A modular, configuration-driven Python tool for downloading financial and macroe
 |---|---|---|---|
 | **Yahoo Finance** (`yahoo`) | No | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` |
 | **FRED** (`fred`) | Optional (`FRED_API_KEY`) | `full` | `economic` (keyed JSON or keyless CSV) |
-| **EODHD** (`eodhd`) | Required (`EODHD_API_KEY`) | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` |
+| **EODHD** (`eodhd`) | Required (`EODHD_API_KEY`) | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals`, `realtime_quote` |
 | **Alpha Vantage** (`alpha_vantage`) | Required (`ALPHAVANTAGE_API_KEY`) | `incremental` | `eod_prices`, `economic` |
 | **Finnhub** (`finnhub`) | Required (`FINNHUB_API_KEY`) | `incremental` | `eod_prices`, `fundamentals` |
 | **CFTC COT** (`cftc`) | Optional (`CFTC_APP_TOKEN`) | `full` | `positioning` (TFF & Disaggregated) |

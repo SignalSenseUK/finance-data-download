@@ -9,7 +9,13 @@ from datetime import date
 import pandas as pd
 from loguru import logger
 
-from finance_downloader.core.models import DataType, DownloadJob, ProviderConfig, RefreshMode
+from finance_downloader.core.models import (
+    DataType,
+    DownloadJob,
+    ErrorCode,
+    ProviderConfig,
+    RefreshMode,
+)
 from finance_downloader.utils.http import register_secret
 
 
@@ -88,6 +94,14 @@ class BaseProvider(ABC):
 
         Returns None if unknown or unsupported.
         """
+
+    def get_quotes(self, symbols: list[str]) -> tuple[pd.DataFrame, dict[str, ErrorCode]]:
+        """Fetch real-time (or delayed) quotes for symbols.
+
+        Implemented only by providers that include DataType.REALTIME_QUOTE
+        in supported_data_types.
+        """
+        raise NotImplementedError(f"Provider '{self.name}' does not implement get_quotes()")
 
     def validate_config(self) -> bool:
         """Validate that the provider configuration is sufficient."""

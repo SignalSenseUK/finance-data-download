@@ -26,3 +26,16 @@ def test_discovery_registers_all_bundled_providers():
     reg.discover_providers()
     names = {p["name"] for p in reg.list_providers()}
     assert {"treasury", "cftc", "fred", "eodhd"} <= names
+
+
+def test_get_provider_class_returns_class_without_instantiating():
+    import pytest
+
+    reg = ProviderRegistry()
+    reg.discover_providers()
+    cls = reg.get_provider_class("treasury")
+    assert cls is UsTreasuryProvider
+    assert reg._instances == {}
+
+    with pytest.raises(ValueError, match="Unknown provider"):
+        reg.get_provider_class("nonexistent")
