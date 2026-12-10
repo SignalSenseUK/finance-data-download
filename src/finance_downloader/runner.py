@@ -259,6 +259,8 @@ class DownloadRunner:
             if base_start is None and job.lookback_days is not None:
                 base_start = today - timedelta(days=job.lookback_days)
             base_end: date | None = job.end_date
+            if base_end is None and job.lookahead_days is not None:
+                base_end = today + timedelta(days=job.lookahead_days)
 
             has_local = self.storage.exists(symbol, job.data_type.value, job.output_subdir)
             meta = (
@@ -307,8 +309,11 @@ class DownloadRunner:
                 fetch_start = base_start
                 logger.info(f"  {symbol}: full refresh from {fetch_start}")
 
-            # Single-symbol job
-            symbol_job = job.model_copy(update={"symbols": [symbol]})
+            # Single-symbol job (propagate computed end_date when lookahead_days applies)
+            job_updates: dict[str, object] = {"symbols": [symbol]}
+            if job.end_date is None and base_end is not None:
+                job_updates["end_date"] = base_end
+            symbol_job = job.model_copy(update=job_updates)
             df = provider.download(symbol_job, start_override=fetch_start)
 
             is_datetime_index = not df.empty and isinstance(df.index, pd.DatetimeIndex)
@@ -325,7 +330,10 @@ class DownloadRunner:
 
             # Empty fetch handling
             if df.empty:
-                if effective_mode == RefreshMode.FULL:
+                if (
+                    effective_mode == RefreshMode.FULL
+                    and job.data_type != DataType.ECONOMIC_CALENDAR
+                ):
                     msg = (
                         f"Provider '{job.provider}' returned no data "
                         f"for '{symbol}' in full refresh"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 from abc import ABC, abstractmethod
 from datetime import date
@@ -9,6 +11,7 @@ from datetime import date
 import pandas as pd
 from loguru import logger
 
+from finance_downloader.core.errors import ProviderError
 from finance_downloader.core.models import (
     DataType,
     DownloadJob,
@@ -38,6 +41,104 @@ def empty_quotes_frame() -> pd.DataFrame:
     df["timestamp_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
     df.index = pd.Index([], name="symbol", dtype="object")
     return df
+
+
+# Canonical symbol and column schema for DataType.ECONOMIC_CALENDAR (index "datetime_utc").
+CALENDAR_SYMBOL = "economic_calendar"
+CALENDAR_COLUMNS = [
+    "event_id",
+    "country",
+    "event",
+    "impact",
+    "period",
+    "actual",
+    "estimate",
+    "prev",
+    "unit",
+]
+_CALENDAR_FLOAT_COLUMNS = ("actual", "estimate", "prev")
+
+
+def parse_optional_float(value: object) -> float:
+    """Parse a numeric value into a finite float, returning NaN for missing/invalid inputs."""
+    if value is None or value == "" or value == "NA" or isinstance(value, bool):
+        return float("nan")
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError, OverflowError):
+        return float("nan")
+    return parsed if math.isfinite(parsed) else float("nan")
+
+
+def parse_optional_str(value: object, *, lower: bool = False) -> str | None:
+    """Normalize an optional string field, turning None/blank into None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text.lower() if lower else text
+
+
+def parse_calendar_timestamp_utc(value: object, context: str) -> pd.Timestamp:
+    """Parse a calendar timestamp string as a UTC pd.Timestamp, or raise PARSE_ERROR."""
+    if not isinstance(value, str) or not value.strip():
+        raise ProviderError(
+            ErrorCode.PARSE_ERROR,
+            f"{context} missing valid timestamp: {value!r}",
+            retryable=False,
+        )
+    try:
+        ts = pd.Timestamp(value.strip())
+    except (ValueError, TypeError) as exc:
+        raise ProviderError(
+            ErrorCode.PARSE_ERROR,
+            f"{context} has invalid timestamp {value!r}: {exc}",
+            retryable=False,
+        ) from None
+    if pd.isna(ts):
+        raise ProviderError(
+            ErrorCode.PARSE_ERROR,
+            f"{context} has invalid timestamp {value!r}",
+            retryable=False,
+        )
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def calendar_event_id(provider: str, country: str, event: str, dt_utc: pd.Timestamp) -> str:
+    """Deterministic 16-hex-char identifier for a single calendar event."""
+    payload = f"{provider}|{country}|{event}|{dt_utc.isoformat()}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def empty_calendar_frame() -> pd.DataFrame:
+    """Return an empty economic calendar DataFrame with the standard schema."""
+    cols: dict[str, pd.Series] = {}
+    for col in CALENDAR_COLUMNS:
+        dtype = "float64" if col in _CALENDAR_FLOAT_COLUMNS else "object"
+        cols[col] = pd.Series(dtype=dtype)
+    df = pd.DataFrame(cols)
+    df.index = pd.DatetimeIndex([], tz="UTC", name="datetime_utc")
+    return df
+
+
+def build_calendar_frame(
+    rows: list[dict[str, object]],
+    timestamps: list[pd.Timestamp],
+) -> pd.DataFrame:
+    """Build a deduplicated, UTC-sorted economic calendar DataFrame."""
+    if not rows:
+        return pd.DataFrame()
+    idx = pd.DatetimeIndex(timestamps, name="datetime_utc")
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    else:
+        idx = idx.tz_convert("UTC")
+    df = pd.DataFrame(rows, index=idx)[CALENDAR_COLUMNS]
+    for col in _CALENDAR_FLOAT_COLUMNS:
+        df[col] = df[col].astype("float64")
+    df = df.drop_duplicates(subset=["event_id"], keep="first")
+    return df.sort_index(kind="mergesort")
 
 
 class BaseProvider(ABC):

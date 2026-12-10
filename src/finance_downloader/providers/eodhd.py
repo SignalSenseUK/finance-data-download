@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from datetime import date
 
 import pandas as pd
@@ -12,16 +11,28 @@ from loguru import logger
 from finance_downloader.core.base_provider import (
     QUOTE_COLUMNS,
     BaseProvider,
+    build_calendar_frame,
+    calendar_event_id,
     empty_quotes_frame,
+    parse_calendar_timestamp_utc,
+    parse_optional_float,
+    parse_optional_str,
 )
 from finance_downloader.core.errors import ProviderError
-from finance_downloader.core.models import DataType, DownloadJob, ErrorCode, ProviderConfig
+from finance_downloader.core.models import (
+    DataType,
+    DownloadJob,
+    ErrorCode,
+    ProviderConfig,
+    RefreshMode,
+)
 from finance_downloader.utils import http
 from finance_downloader.utils.http import provider_retry, redact
 from finance_downloader.utils.rate_limiter import RateLimiter
 
 BASE_URL = "https://eodhd.com/api"
 DEFAULT_REALTIME_BATCH_SIZE = 15
+DEFAULT_CALENDAR_PAGE_SIZE = 1000
 # Quote timestamps are epoch seconds; anything above this (2100-01-01) is most likely
 # milliseconds or garbage and is treated as missing rather than misparsed.
 _MAX_QUOTE_EPOCH_SECONDS = 4_102_444_800
@@ -36,14 +47,7 @@ def _realtime_batch_size(extra: dict) -> int:
     return value
 
 
-def _parse_quote_float(value: object) -> float:
-    if value is None or value == "" or value == "NA" or isinstance(value, bool):
-        return float("nan")
-    try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (ValueError, TypeError, OverflowError):
-        return float("nan")
-    return parsed if math.isfinite(parsed) else float("nan")
+_parse_quote_float = parse_optional_float
 
 
 def _parse_quote_timestamp(value: object) -> pd.Timestamp:
@@ -73,10 +77,17 @@ class EodhdProvider(BaseProvider):
         DataType.DIVIDENDS,
         DataType.SPLITS,
         DataType.FUNDAMENTALS,
+        DataType.ECONOMIC_CALENDAR,
         DataType.REALTIME_QUOTE,
     ]
 
     default_api_key_env = "EODHD_API_KEY"
+    _calendar_page_size = DEFAULT_CALENDAR_PAGE_SIZE
+
+    def default_refresh_mode(self, data_type: DataType) -> RefreshMode:
+        if data_type == DataType.ECONOMIC_CALENDAR:
+            return RefreshMode.FULL
+        return super().default_refresh_mode(data_type)
 
     def __init__(self, config: ProviderConfig | None = None) -> None:
         super().__init__(config)
@@ -159,6 +170,8 @@ class EodhdProvider(BaseProvider):
             return self._download_splits(symbol, job, start_override)
         elif data_type == DataType.FUNDAMENTALS:
             return self._download_fundamentals(symbol)
+        elif data_type == DataType.ECONOMIC_CALENDAR:
+            return self._download_economic_calendar(job, start_override)
         else:
             raise ValueError(f"Unsupported data type for EODHD: {data_type}")
 
@@ -262,6 +275,66 @@ class EodhdProvider(BaseProvider):
 
         return df
 
+    def _download_economic_calendar(
+        self, job: DownloadJob, start_override: date | None
+    ) -> pd.DataFrame:
+        """Download paged economic calendar events via /economic-events endpoint."""
+        start = start_override or job.start_date
+        end = job.end_date
+        page_size = self._calendar_page_size
+        offset = 0
+        all_items: list[dict] = []
+
+        while True:
+            params: dict[str, object] = {"limit": page_size, "offset": offset}
+            if start:
+                params["from"] = str(start)
+            if end:
+                params["to"] = str(end)
+            data = self._get("economic-events", params, not_found=ErrorCode.PROVIDER_HTTP)
+            if not isinstance(data, list):
+                raise ProviderError(
+                    ErrorCode.PARSE_ERROR,
+                    "EODHD economic-events response is not a list of records",
+                    retryable=False,
+                )
+            for item in data:
+                if not isinstance(item, dict):
+                    raise ProviderError(
+                        ErrorCode.PARSE_ERROR,
+                        "EODHD economic-events record is not a JSON object",
+                        retryable=False,
+                    )
+                all_items.append(item)
+            if len(data) < page_size:
+                break
+            offset += len(data)
+
+        rows: list[dict[str, object]] = []
+        timestamps: list[pd.Timestamp] = []
+        for item in all_items:
+            ts_utc = parse_calendar_timestamp_utc(
+                item.get("date"), "EODHD economic-events record"
+            )
+            country = parse_optional_str(item.get("country")) or ""
+            event = parse_optional_str(item.get("type")) or ""
+            timestamps.append(ts_utc)
+            rows.append(
+                {
+                    "event_id": calendar_event_id(self.name, country, event, ts_utc),
+                    "country": country,
+                    "event": event,
+                    "impact": None,
+                    "period": parse_optional_str(item.get("period")),
+                    "actual": parse_optional_float(item.get("actual")),
+                    "estimate": parse_optional_float(item.get("estimate")),
+                    "prev": parse_optional_float(item.get("previous")),
+                    "unit": None,
+                }
+            )
+
+        return build_calendar_frame(rows, timestamps)
+
     def get_quotes(self, symbols: list[str]) -> tuple[pd.DataFrame, dict[str, ErrorCode]]:
         """Fetch batched real-time (delayed) quotes from EODHD /real-time endpoint."""
         if not symbols:
@@ -351,6 +424,8 @@ class EodhdProvider(BaseProvider):
         return df[QUOTE_COLUMNS], errors
 
     def get_last_available_date(self, symbol: str, data_type: DataType) -> date | None:
+        if data_type in (DataType.ECONOMIC_CALENDAR, DataType.REALTIME_QUOTE):
+            return None
         try:
             eodhd_sym = self._symbol(symbol)
             data = self._get(f"eod/{eodhd_sym}", {"order": "d", "limit": "1"})

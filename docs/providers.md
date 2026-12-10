@@ -8,9 +8,9 @@
 |---|---|---|---|---|---|---|
 | `yahoo` | No | — | None | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` | `yfinance` + library retry |
 | `fred` | Optional (free) | `FRED_API_KEY` | 120/min (keyed) / 30/min (keyless) | `full` | `economic` | `utils/http.get` + `provider_retry` |
-| `eodhd` | Yes (free tier) | `EODHD_API_KEY` | 20/min | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals`, `realtime_quote` (via `DataClient.get_quotes` only) | `utils/http.get` + `provider_retry` |
+| `eodhd` | Yes (free tier) | `EODHD_API_KEY` | 20/min | `incremental` (`full` for `economic_calendar`) | `eod_prices`, `dividends`, `splits`, `fundamentals`, `economic_calendar`, `realtime_quote` (via `DataClient.get_quotes` only) | `utils/http.get` + `provider_retry` |
 | `alpha_vantage` | Yes (free tier) | `ALPHAVANTAGE_API_KEY` | 5/min | `incremental` | `eod_prices`, `economic` | `utils/http.get` + `provider_retry` |
-| `finnhub` | Yes (free tier) | `FINNHUB_API_KEY` | 60/min | `incremental` | `eod_prices`, `fundamentals` | `utils/http.get` + `provider_retry` |
+| `finnhub` | Yes (free tier) | `FINNHUB_API_KEY` | 60/min | `incremental` (`full` for `economic_calendar`) | `eod_prices`, `fundamentals`, `economic_calendar` | `utils/http.get` + `provider_retry` |
 | `cftc` | Optional (free) | `CFTC_APP_TOKEN` | 60/min | `full` | `positioning` | `utils/http.get` + `provider_retry` |
 | `treasury` | No | — | 30/min | `rolling_overlap` | `yield_curve` | `utils/http.get` + `provider_retry` |
 | `databento` | Yes ($125 free) | `DATABENTO_API_KEY` | None | `incremental` | `eod_prices`, `intraday` | `databento` client + retry |
@@ -70,8 +70,8 @@ In both modes, FRED's missing-value marker `.` is parsed as `NaN` and dropped. O
 
 - **Module:** [eodhd.py](../src/finance_downloader/providers/eodhd.py)
 - **API Key:** Required (`EODHD_API_KEY`)
-- **Data Types:** `eod_prices`, `dividends`, `splits`, `fundamentals`, `realtime_quote` (not valid in jobs; see below)
-- **Default Refresh Mode:** `incremental`
+- **Data Types:** `eod_prices`, `dividends`, `splits`, `fundamentals`, `economic_calendar`, `realtime_quote` (not valid in jobs; see below)
+- **Default Refresh Mode:** `incremental` (`full` for `economic_calendar`)
 - **Default Rate Limit:** 20 calls/minute (configurable via `rate_limit_per_minute`; note that EODHD's free plan also enforces a 20 calls/**day** limit that the per-minute limiter does not track)
 
 Symbols follow `TICKER.EXCHANGE` format (e.g. `AAPL.US`, `VOD.LSE`, `BMW.XETRA`, `EURUSD.FOREX`, `GSPC.INDX`, `BTC-USD.CC`). Symbols without a `.` automatically receive `.US`.
@@ -81,6 +81,7 @@ Symbols follow `TICKER.EXCHANGE` format (e.g. `AAPL.US`, `VOD.LSE`, `BMW.XETRA`,
   - `dividends` (`div/{symbol}`): `amount`
   - `splits` (`splits/{symbol}`): `ratio`
   - `fundamentals` (`fundamentals/{symbol}`): quarterly Income Statement, Balance Sheet, and Cash Flow records
+  - `economic_calendar` (`economic-events?from=...&to=...&limit=1000&offset={n}`): paged macro calendar events (use symbol `"economic_calendar"`, `full` refresh mode). Indexed by tz-aware UTC `datetime_utc` (non-unique) with columns `event_id, country, event, impact, period, actual, estimate, prev, unit` (`impact` and `unit` are `None`). Requires a plan covering economic events; HTTP `403` maps to `PROVIDER_AUTH` without retry.
   - `realtime_quote` (`real-time/{first}?s={rest}`): delayed quotes returned by [`DataClient.get_quotes`](client.md#5-real-time-quotes-get_quotes), never stored. Batches hold `extra["realtime_batch_size"]` symbols (positive integer, default `15`); an invalid value makes provider construction fail with `ValueError` (jobs then report `INTERNAL_ERROR`).
 - **Error classification:** HTTP `404` on symbol endpoints → `SYMBOL_UNKNOWN` (not retried); non-list JSON, missing `date` column, or invalid dates → `PARSE_ERROR`.
 - **Tip:** For ETFs/equities with dividends, configure `"refresh_mode": "full"` with `"lookback_days": 800` so ex-dividend restatements of `adjusted_close` propagate cleanly across your research window without losing older rows before the window.
@@ -113,12 +114,13 @@ Symbols follow `TICKER.EXCHANGE` format (e.g. `AAPL.US`, `VOD.LSE`, `BMW.XETRA`,
 
 - **Module:** [finnhub.py](../src/finance_downloader/providers/finnhub.py)
 - **API Key:** Required (`FINNHUB_API_KEY`)
-- **Data Types:** `eod_prices`, `fundamentals`
-- **Default Refresh Mode:** `incremental`
+- **Data Types:** `eod_prices`, `fundamentals`, `economic_calendar`
+- **Default Refresh Mode:** `incremental` (`full` for `economic_calendar`)
 - **Default Rate Limit:** 60 calls/minute
 
 - `eod_prices` (`/stock/candle`, daily resolution): emits `open, high, low, close, volume`. Missing `o`/`h`/`l`/`c`/`v` keys, ragged arrays, or non-object JSON raise `ErrorCode.PARSE_ERROR`.
 - `fundamentals` (`/stock/financials-reported`, quarterly): flattened reported financial concepts indexed by filing date.
+- `economic_calendar` (`/calendar/economic?from=...&to=...`, use symbol `"economic_calendar"`): macro calendar events indexed by tz-aware UTC `datetime_utc` (non-unique) with columns `event_id, country, event, impact, period, actual, estimate, prev, unit`. Requires a paid Finnhub plan; HTTP `401`/`403` maps to `PROVIDER_AUTH` without retry.
 
 ---
 

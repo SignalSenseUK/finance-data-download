@@ -140,7 +140,7 @@ All classified failures raise `ProviderError(code, message, *, status=None, retr
 | `PROVIDER_AUTH` | HTTP `401`/`403`, missing/disabled API key, Alpha Vantage premium endpoint / invalid `apikey` | No |
 | `SYMBOL_UNKNOWN` | HTTP `404` on symbol endpoints, FRED 400 unknown series, invalid CFTC/Treasury symbol | No |
 | `PARSE_ERROR` | Invalid JSON/CSV, `ContentDecodingError`, missing required fields, malformed/blank dates | No |
-| `PROVIDER_EMPTY` | Empty result returned in `full` refresh mode | No |
+| `PROVIDER_EMPTY` | Empty result returned in `full` refresh mode (except `economic_calendar`, where empty windows succeed) | No |
 | `REPLACE_GUARD` | `full` refresh refused because fetched rows < 50% of stored rows in window | No |
 | `NOT_CACHED` | `DataClient.get_series(..., refresh="never")` found no local data for the provider ([client guide](client.md)) | No |
 | `INTERNAL_ERROR` | Lock timeout, unreadable existing dataset file, or any unexpected exception | No |

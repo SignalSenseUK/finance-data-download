@@ -76,6 +76,7 @@ frame = client.get_series(
 - `frame.df` is always a **private copy**—mutating it never affects the cache or other frames.
 - **Index guarantees (`SeriesFrame`):**
   - Daily and weekly series (every `DatetimeIndex` type except `ECONOMIC_CALENDAR`) are returned with a **tz-naive** `DatetimeIndex` named `"date"`, sorted ascending. Timezone-aware stored indexes (such as `yfinance` exchange timezones) drop their timezone via `tz_localize(None)` so local trading dates are preserved.
+  - Economic calendar datasets (`DataType.ECONOMIC_CALENDAR`) are returned with a **tz-aware UTC** `DatetimeIndex` named `"datetime_utc"` (non-unique, sorted ascending).
   - Non-`DatetimeIndex` datasets (such as period-indexed `fundamentals` or `filings`) are returned as stored and not sliced by `start`/`end`.
 
 ### Staleness Rules (`refresh="if_stale"`)
@@ -139,3 +140,27 @@ print(quotes.errors)        # dict[str, ErrorCode] for any failed/unknown symbol
 - **Missing API key:** If the provider is unavailable, returns an empty DataFrame with `ErrorCode.PROVIDER_AUTH` for every requested symbol and makes no HTTP calls.
 - **Unsupported provider:** Raises `ValueError`.
 - **Freshness:** EODHD quotes are delayed; judge quote freshness from `df["timestamp_utc"]`, not `quotes.requested_at`.
+
+---
+
+## 6. Economic Calendar (`get_calendar`)
+
+Fetch and cache macro economic calendar events from providers supporting `DataType.ECONOMIC_CALENDAR` (`finnhub` and `eodhd`), stored under the canonical symbol `"economic_calendar"`:
+
+```python
+cal = client.get_calendar(
+    "eodhd",
+    start=date(2025, 1, 10),
+    end=date(2025, 1, 17),
+    countries=["US", "GB"],          # filters the returned slice only
+    refresh="if_stale",              # "if_stale" | "never" | "always"
+    max_age=timedelta(hours=6),
+    subdir=None,                     # optional subdir override (e.g. to separate finnhub and eodhd)
+)
+print(cal.df)  # UTC DatetimeIndex "datetime_utc"; columns: event_id, country, event, impact, period, actual, estimate, prev, unit
+```
+
+- **Freshness (`refresh="if_stale"`):** Fresh only when local data exists, `meta.fetch_start <= start`, `meta.fetch_end >= end`, and `checked >= now - max_age`. Missing `fetch_start` or `fetch_end` is treated as stale. Otherwise syncs the exact window `[start, end]` in `RefreshMode.FULL` (replacing rows inside `[start, end]` while preserving rows outside it).
+- **Country filtering:** `countries` is case-insensitive and filters only the returned `cal.df` copy; all countries returned by the provider remain stored on disk.
+- **Empty windows:** An empty calendar window (for example a weekend) succeeds rather than failing with `PROVIDER_EMPTY` and updates `last_checked`/`fetch_start`/`fetch_end` when local data exists.
+- **Outcomes & ownership:** Follows the same outcomes table, offline `refresh="never"` (`NOT_CACHED`), error isolation (e.g. HTTP `403` → `PROVIDER_AUTH`), and dataset ownership rules as `get_series()`. Pass a distinct `subdir=` if caching calendars from both `finnhub` and `eodhd` in the same `output_dir`.

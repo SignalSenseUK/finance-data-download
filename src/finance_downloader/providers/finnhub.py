@@ -9,9 +9,22 @@ import pandas as pd
 import requests
 from loguru import logger
 
-from finance_downloader.core.base_provider import BaseProvider
+from finance_downloader.core.base_provider import (
+    BaseProvider,
+    build_calendar_frame,
+    calendar_event_id,
+    parse_calendar_timestamp_utc,
+    parse_optional_float,
+    parse_optional_str,
+)
 from finance_downloader.core.errors import ProviderError
-from finance_downloader.core.models import DataType, DownloadJob, ErrorCode, ProviderConfig
+from finance_downloader.core.models import (
+    DataType,
+    DownloadJob,
+    ErrorCode,
+    ProviderConfig,
+    RefreshMode,
+)
 from finance_downloader.utils import http
 from finance_downloader.utils.http import provider_retry, redact
 from finance_downloader.utils.rate_limiter import RateLimiter
@@ -29,9 +42,18 @@ class FinnhubProvider(BaseProvider):
     """
 
     name = "finnhub"
-    supported_data_types = [DataType.EOD_PRICES, DataType.FUNDAMENTALS]
+    supported_data_types = [
+        DataType.EOD_PRICES,
+        DataType.FUNDAMENTALS,
+        DataType.ECONOMIC_CALENDAR,
+    ]
 
     default_api_key_env = "FINNHUB_API_KEY"
+
+    def default_refresh_mode(self, data_type: DataType) -> RefreshMode:
+        if data_type == DataType.ECONOMIC_CALENDAR:
+            return RefreshMode.FULL
+        return super().default_refresh_mode(data_type)
 
     def __init__(self, config: ProviderConfig | None = None) -> None:
         super().__init__(config)
@@ -87,6 +109,8 @@ class FinnhubProvider(BaseProvider):
             return self._download_candles(symbol, job, start_override)
         elif job.data_type == DataType.FUNDAMENTALS:
             return self._download_financials(symbol)
+        elif job.data_type == DataType.ECONOMIC_CALENDAR:
+            return self._download_economic_calendar(job, start_override)
         else:
             raise ValueError(f"Unsupported data type for Finnhub: {job.data_type}")
 
@@ -174,7 +198,60 @@ class FinnhubProvider(BaseProvider):
 
         return df
 
+    def _download_economic_calendar(
+        self, job: DownloadJob, start_override: date | None
+    ) -> pd.DataFrame:
+        """Download economic calendar events via /calendar/economic endpoint."""
+        params: dict[str, str] = {}
+        start = start_override or job.start_date
+        if start:
+            params["from"] = str(start)
+        if job.end_date:
+            params["to"] = str(job.end_date)
+
+        data = self._get("calendar/economic", params, not_found=ErrorCode.PROVIDER_HTTP)
+        events = data.get("economicCalendar")
+        if not isinstance(events, list):
+            raise ProviderError(
+                ErrorCode.PARSE_ERROR,
+                "Finnhub calendar/economic response missing 'economicCalendar' list",
+                retryable=False,
+            )
+
+        rows: list[dict[str, object]] = []
+        timestamps: list[pd.Timestamp] = []
+        for item in events:
+            if not isinstance(item, dict):
+                raise ProviderError(
+                    ErrorCode.PARSE_ERROR,
+                    "Finnhub calendar/economic record is not a JSON object",
+                    retryable=False,
+                )
+            ts_utc = parse_calendar_timestamp_utc(
+                item.get("time"), "Finnhub calendar/economic record"
+            )
+            country = parse_optional_str(item.get("country")) or ""
+            event = parse_optional_str(item.get("event")) or ""
+            timestamps.append(ts_utc)
+            rows.append(
+                {
+                    "event_id": calendar_event_id(self.name, country, event, ts_utc),
+                    "country": country,
+                    "event": event,
+                    "impact": parse_optional_str(item.get("impact"), lower=True),
+                    "period": parse_optional_str(item.get("period")),
+                    "actual": parse_optional_float(item.get("actual")),
+                    "estimate": parse_optional_float(item.get("estimate")),
+                    "prev": parse_optional_float(item.get("prev")),
+                    "unit": parse_optional_str(item.get("unit")),
+                }
+            )
+
+        return build_calendar_frame(rows, timestamps)
+
     def get_last_available_date(self, symbol: str, data_type: DataType) -> date | None:
+        if data_type == DataType.ECONOMIC_CALENDAR:
+            return None
         try:
             now_ts = int(_time.time())
             week_ago = now_ts - 7 * 86400

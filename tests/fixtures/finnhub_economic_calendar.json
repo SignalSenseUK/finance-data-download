@@ -1,0 +1,64 @@
+{
+  "economicCalendar": [
+    {
+      "actual": 256.0,
+      "country": "US",
+      "estimate": 160.0,
+      "event": "Non Farm Payrolls",
+      "impact": "high",
+      "prev": 212.0,
+      "time": "2025-01-10 13:30:00",
+      "unit": "K"
+    },
+    {
+      "actual": 4.1,
+      "country": "US",
+      "estimate": 4.2,
+      "event": "Unemployment Rate",
+      "impact": "High",
+      "prev": 4.2,
+      "time": "2025-01-10 13:30:00",
+      "unit": "%"
+    },
+    {
+      "actual": 256.0,
+      "country": "US",
+      "estimate": 160.0,
+      "event": "Non Farm Payrolls",
+      "impact": "high",
+      "prev": 212.0,
+      "time": "2025-01-10 13:30:00",
+      "unit": "K"
+    },
+    {
+      "actual": 0.1,
+      "country": "GB",
+      "estimate": 0.2,
+      "event": "GDP MoM",
+      "impact": "medium",
+      "prev": -0.1,
+      "time": "2025-01-14 07:00:00",
+      "unit": "%"
+    },
+    {
+      "actual": null,
+      "country": "US",
+      "estimate": 2.9,
+      "event": "CPI YoY",
+      "impact": "high",
+      "prev": 2.7,
+      "time": "2025-01-15 13:30:00",
+      "unit": "%"
+    },
+    {
+      "actual": null,
+      "country": "EU",
+      "estimate": null,
+      "event": "Industrial Production MoM",
+      "impact": "low",
+      "prev": 0.0,
+      "time": "2025-01-15 10:00:00",
+      "unit": ""
+    }
+  ]
+}

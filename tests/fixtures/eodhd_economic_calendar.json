@@ -1,0 +1,62 @@
+[
+  {
+    "type": "Non Farm Payrolls",
+    "comparison": null,
+    "period": "Dec",
+    "country": "US",
+    "date": "2025-01-10 13:30:00",
+    "actual": 256.0,
+    "previous": 212.0,
+    "estimate": 160.0,
+    "change": 44.0,
+    "change_percentage": 20.75
+  },
+  {
+    "type": "Unemployment Rate",
+    "comparison": null,
+    "period": "Dec",
+    "country": "US",
+    "date": "2025-01-10 13:30:00",
+    "actual": 4.1,
+    "previous": 4.2,
+    "estimate": 4.2,
+    "change": -0.1,
+    "change_percentage": -2.38
+  },
+  {
+    "type": "Non Farm Payrolls",
+    "comparison": null,
+    "period": "Dec",
+    "country": "US",
+    "date": "2025-01-10 13:30:00",
+    "actual": 256.0,
+    "previous": 212.0,
+    "estimate": 160.0,
+    "change": 44.0,
+    "change_percentage": 20.75
+  },
+  {
+    "type": "GDP MoM",
+    "comparison": "mom",
+    "period": "Nov",
+    "country": "GB",
+    "date": "2025-01-14 07:00:00",
+    "actual": 0.1,
+    "previous": -0.1,
+    "estimate": 0.2,
+    "change": 0.2,
+    "change_percentage": null
+  },
+  {
+    "type": "CPI YoY",
+    "comparison": "yoy",
+    "period": "Dec",
+    "country": "US",
+    "date": "2025-01-15 13:30:00",
+    "actual": null,
+    "previous": 2.7,
+    "estimate": 2.9,
+    "change": null,
+    "change_percentage": null
+  }
+]

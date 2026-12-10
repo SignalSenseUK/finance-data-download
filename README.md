@@ -34,9 +34,9 @@ A modular, configuration-driven Python tool for downloading financial and macroe
 |---|---|---|---|
 | **Yahoo Finance** (`yahoo`) | No | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals` |
 | **FRED** (`fred`) | Optional (`FRED_API_KEY`) | `full` | `economic` (keyed JSON or keyless CSV) |
-| **EODHD** (`eodhd`) | Required (`EODHD_API_KEY`) | `incremental` | `eod_prices`, `dividends`, `splits`, `fundamentals`, `realtime_quote` |
+| **EODHD** (`eodhd`) | Required (`EODHD_API_KEY`) | `incremental` (`full` for `economic_calendar`) | `eod_prices`, `dividends`, `splits`, `fundamentals`, `economic_calendar`, `realtime_quote` |
 | **Alpha Vantage** (`alpha_vantage`) | Required (`ALPHAVANTAGE_API_KEY`) | `incremental` | `eod_prices`, `economic` |
-| **Finnhub** (`finnhub`) | Required (`FINNHUB_API_KEY`) | `incremental` | `eod_prices`, `fundamentals` |
+| **Finnhub** (`finnhub`) | Required (`FINNHUB_API_KEY`) | `incremental` (`full` for `economic_calendar`) | `eod_prices`, `fundamentals`, `economic_calendar` |
 | **CFTC COT** (`cftc`) | Optional (`CFTC_APP_TOKEN`) | `full` | `positioning` (TFF & Disaggregated) |
 | **US Treasury** (`treasury`) | No | `rolling_overlap` | `yield_curve` (`yield_curve` symbol) |
 | **Databento** (`databento`) | Required (`DATABENTO_API_KEY`) | `incremental` | `eod_prices`, `intraday` |

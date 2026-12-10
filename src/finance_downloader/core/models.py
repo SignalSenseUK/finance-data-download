@@ -112,6 +112,7 @@ class DownloadJob(BaseModel):
     refresh_mode: RefreshMode | None = None
     overlap_days: int = Field(default=14, ge=0)
     lookback_days: int | None = Field(default=None, gt=0)
+    lookahead_days: int | None = Field(default=None, gt=0)
     exclude_partial_today: bool = True
     settle_tz: str = "America/New_York"
     settle_after: str = "17:00"

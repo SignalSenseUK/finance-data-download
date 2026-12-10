@@ -20,7 +20,12 @@ from pydantic import BaseModel, field_validator
 
 from finance_downloader import __version__
 from finance_downloader.config import load_config
-from finance_downloader.core.base_provider import BaseProvider, empty_quotes_frame
+from finance_downloader.core.base_provider import (
+    CALENDAR_SYMBOL,
+    BaseProvider,
+    empty_calendar_frame,
+    empty_quotes_frame,
+)
 from finance_downloader.core.models import (
     AppConfig,
     DataType,
@@ -124,7 +129,7 @@ def _normalize_and_slice(
 ) -> pd.DataFrame:
     """Normalize index per §1.2 and apply inclusive [start, end] slicing, returning a copy."""
     if df.empty:
-        return df.copy()
+        return empty_calendar_frame() if data_type == DataType.ECONOMIC_CALENDAR else df.copy()
 
     out = df.copy()
     if isinstance(out.index, pd.DatetimeIndex):
@@ -139,10 +144,20 @@ def _normalize_and_slice(
                 # Drop tz without converting to UTC so local trading dates are preserved.
                 out.index = out.index.tz_localize(None)
             out.index.name = "date"
-        out = out.sort_index()
+        out = out.sort_index(kind="mergesort")
         if start is not None or end is not None:
             out = out[window_mask(out, start, end)].copy()
     return out
+
+
+def _filter_calendar_countries(
+    df: pd.DataFrame, countries: list[str] | None
+) -> pd.DataFrame:
+    if countries is None or df.empty or "country" not in df.columns:
+        return df
+    allowed = {c.strip().upper() for c in countries}
+    mask = df["country"].fillna("").astype(str).str.strip().str.upper().isin(allowed)
+    return df[mask].copy()
 
 
 def _is_stale(
@@ -169,6 +184,26 @@ def _is_stale(
             return False
         return checked < now - recheck_interval
 
+    return checked < now - max_age
+
+
+def _is_calendar_stale(
+    df: pd.DataFrame,
+    meta: DownloadMetadata | None,
+    *,
+    now: datetime,
+    start: date,
+    end: date,
+    max_age: timedelta,
+) -> bool:
+    """Evaluate §2.3 staleness rules for DataClient.get_calendar."""
+    if meta is None or df.empty:
+        return True
+    if meta.fetch_start is None or meta.fetch_end is None:
+        return True
+    if meta.fetch_start > start or meta.fetch_end < end:
+        return True
+    checked = meta.last_checked or meta.last_downloaded
     return checked < now - max_age
 
 
@@ -315,6 +350,33 @@ class DataClient:
             kwargs["overlap_days"] = overlap_days
         return DownloadJob(**kwargs)
 
+    def _build_calendar_sync_job(
+        self,
+        provider: str,
+        effective_subdir: str,
+        resolved_job: DownloadJob | None,
+        *,
+        start: date,
+        end: date,
+    ) -> DownloadJob:
+        updates: dict = {
+            "symbols": [CALENDAR_SYMBOL],
+            "output_subdir": effective_subdir,
+            "refresh_mode": RefreshMode.FULL,
+            "start_date": start,
+            "end_date": end,
+            "lookback_days": None,
+            "lookahead_days": None,
+        }
+        if resolved_job is not None:
+            return DownloadJob.model_validate({**resolved_job.model_dump(), **updates})
+        return DownloadJob(
+            name=f"client:{provider}:{CALENDAR_SYMBOL}",
+            provider=provider,
+            data_type=DataType.ECONOMIC_CALENDAR,
+            **updates,
+        )
+
     def _make_series_frame(
         self,
         provider: str,
@@ -328,8 +390,11 @@ class DataClient:
         from_cache: bool,
         error_code: ErrorCode | None = None,
         error: str | None = None,
+        countries: list[str] | None = None,
     ) -> SeriesFrame:
         sliced = _normalize_and_slice(df, data_type, start, end)
+        if countries is not None:
+            sliced = _filter_calendar_countries(sliced, countries)
         return SeriesFrame(
             provider=provider,
             symbol=symbol,
@@ -370,11 +435,16 @@ class DataClient:
         error_code: ErrorCode,
         error: str,
     ) -> SeriesFrame:
+        empty = (
+            empty_calendar_frame()
+            if data_type == DataType.ECONOMIC_CALENDAR
+            else pd.DataFrame()
+        )
         return SeriesFrame(
             provider=provider,
             symbol=symbol,
             data_type=data_type,
-            df=pd.DataFrame(),
+            df=empty,
             fetched_at=None,
             checked_at=None,
             last_data_date=None,
@@ -508,6 +578,130 @@ class DataClient:
                 from_cache=not dl_res.success,
                 error_code=None if dl_res.success else dl_res.error_code,
                 error=None if dl_res.success else dl_res.error,
+            )
+
+    def get_calendar(
+        self,
+        provider: str,
+        start: date,
+        end: date,
+        *,
+        countries: list[str] | None = None,
+        refresh: RefreshPolicy = "if_stale",
+        max_age: timedelta = timedelta(hours=6),
+        subdir: str | None = None,
+    ) -> SeriesFrame:
+        """Read economic calendar events for [start, end], syncing from the provider if needed."""
+        valid_refresh = get_args(RefreshPolicy)
+        if refresh not in valid_refresh:
+            raise ValueError(f"Invalid refresh={refresh!r}: expected one of {valid_refresh}")
+        start_date = _as_date(start, "start")
+        end_date = _as_date(end, "end")
+        if start_date is None:
+            raise TypeError("start must be a date or datetime, got NoneType")
+        if end_date is None:
+            raise TypeError("end must be a date or datetime, got NoneType")
+        if start_date > end_date:
+            raise ValueError(f"start ({start_date}) must be <= end ({end_date})")
+
+        data_type = DataType.ECONOMIC_CALENDAR
+        symbol = CALENDAR_SYMBOL
+        self._validate_provider_and_type(provider, data_type)
+        effective_subdir, resolved_job = self._resolve_dataset(
+            provider, symbol, data_type, subdir=subdir
+        )
+        sync_job = self._build_calendar_sync_job(
+            provider, effective_subdir, resolved_job, start=start_date, end=end_date
+        )
+        location = f"{effective_subdir or '.'}/{symbol}_{data_type.value}"
+
+        if refresh == "never":
+            df, meta, conflict = self._read_dataset(provider, symbol, data_type, effective_subdir)
+            if meta is None or df.empty:
+                detail = f" (stored data belongs to {conflict})" if conflict else ""
+                return self._error_frame(
+                    provider,
+                    symbol,
+                    data_type,
+                    ErrorCode.NOT_CACHED,
+                    f"Dataset not cached locally: {provider}/{symbol}/{data_type.value}{detail}",
+                )
+            return self._make_series_frame(
+                provider,
+                symbol,
+                data_type,
+                df,
+                meta,
+                start=start_date,
+                end=end_date,
+                from_cache=True,
+                countries=countries,
+            )
+
+        with self._get_dataset_lock(effective_subdir, symbol, data_type):
+            df, meta, conflict = self._read_dataset(provider, symbol, data_type, effective_subdir)
+            if conflict is not None:
+                return self._error_frame(
+                    provider,
+                    symbol,
+                    data_type,
+                    ErrorCode.INTERNAL_ERROR,
+                    f"Stored dataset {location} belongs to {conflict}, not provider "
+                    f"'{provider}', symbol '{symbol}'; pass a different subdir= to keep them apart",
+                )
+            now = now_utc(self._clock)
+            needs_sync = refresh == "always" or _is_calendar_stale(
+                df, meta, now=now, start=start_date, end=end_date, max_age=max_age
+            )
+            if not needs_sync:
+                return self._make_series_frame(
+                    provider,
+                    symbol,
+                    data_type,
+                    df,
+                    meta,
+                    start=start_date,
+                    end=end_date,
+                    from_cache=True,
+                    countries=countries,
+                )
+
+            try:
+                self._get_or_create_provider(provider)
+            except Exception as exc:
+                return self._make_series_frame(
+                    provider,
+                    symbol,
+                    data_type,
+                    df,
+                    meta,
+                    start=start_date,
+                    end=end_date,
+                    from_cache=True,
+                    error_code=ErrorCode.INTERNAL_ERROR,
+                    error=redact(f"Could not create provider '{provider}': {exc}"),
+                    countries=countries,
+                )
+
+            runner = DownloadRunner(self.config, self._registry, clock=self._clock)
+            job_result = runner.run_job(sync_job)
+            dl_res = job_result.results[0]
+
+            df_after, meta_after, _ = self._read_dataset(
+                provider, symbol, data_type, effective_subdir
+            )
+            return self._make_series_frame(
+                provider,
+                symbol,
+                data_type,
+                df_after,
+                meta_after,
+                start=start_date,
+                end=end_date,
+                from_cache=not dl_res.success,
+                error_code=None if dl_res.success else dl_res.error_code,
+                error=None if dl_res.success else dl_res.error,
+                countries=countries,
             )
 
     def snapshot_to(

@@ -73,6 +73,7 @@ Setting `"api_key_env": ""` (empty string) explicitly disables the key:
 | `refresh_mode` | `"incremental" \| "rolling_overlap" \| "full" \| null` | `null` | `null` uses `provider.default_refresh_mode(data_type)` |
 | `overlap_days` | `int` | `14` | `>= 0`. Calendar days re-fetched behind `last_data_date` in `rolling_overlap` |
 | `lookback_days` | `int \| null` | `null` | `> 0`. When `start_date` is unset, sets window start to `today - lookback_days` (ignored if `start_date` is set) |
+| `lookahead_days` | `int \| null` | `null` | `> 0`. When `end_date` is unset, sets window end to `today + lookahead_days` in `settle_tz` (ignored if `end_date` is set); propagated to providers and recorded as `fetch_end` |
 | `exclude_partial_today` | `bool` | `true` | Applies the settled-bar cutoff (§4) to daily settled data types |
 | `settle_tz` | `str` | `"America/New_York"` | Valid IANA timezone name used for `today` and the settlement cutoff |
 | `settle_after` | `str` | `"17:00"` | Local time (`HH:MM`, `HH:MM:SS`, or `"24:00"`) after which today's bar is considered settled |
@@ -95,7 +96,8 @@ Provider defaults:
 | `fred` | `full` | Macro series (`PAYEMS`, `PCEPILFE`, `ICSA`, `GDPNOW`, etc.) are regularly revised retroactively |
 | `cftc` | `full` | Weekly history is small (~1,000 rows, 1–2 pages) and full refreshes pick up CFTC corrections |
 | `treasury` | `rolling_overlap` | Re-fetches recent curve rows to pick up revisions without re-downloading every historical year |
-| All other providers | `incremental` | Preserves v0.1 append-only behavior unless opted in |
+| `eodhd`, `finnhub` (`economic_calendar`) | `full` | Replaces the fetched calendar window so rescheduled/cancelled events and late actuals stay accurate |
+| All other providers / types | `incremental` | Preserves v0.1 append-only behavior unless opted in |
 
 ### Fetch Window & Storage Rules
 
@@ -103,7 +105,7 @@ Let:
 - `today` = current date in `job.settle_tz`
 - `L` = `meta.last_data_date` from the dataset's metadata sidecar (or `None` if no local data)
 - `S` = `job.start_date` if set, else `today - lookback_days` if `lookback_days` is set, else `None`
-- `E` = `job.end_date`
+- `E` = `job.end_date` if set, else `today + lookahead_days` if `lookahead_days` is set, else `None`
 
 | Mode | No local data | Local data exists | Storage write |
 |---|---|---|---|
@@ -119,7 +121,7 @@ In `incremental` mode, when no settled-bar cutoff applies, `cutoff` defaults to 
 - **Shrink guard (`full` only):** If local data exists and `allow_shrink` is `false`, the runner counts existing stored rows inside `[S, E]`. If the new fetch returns fewer than 50% of that count, no write occurs and the symbol fails with `ErrorCode.REPLACE_GUARD`. If the existing file on disk is corrupt/unreadable, the guard fails with `ErrorCode.INTERNAL_ERROR` instead of silently overwriting it (pass `allow_shrink: true` on an unwindowed `full` job or call `DataStorage.write()` directly to repair).
 - **Empty results:**
   - In `incremental` and `rolling_overlap`, an empty fetch (including when all fetched rows are dropped by the cutoff) succeeds with `rows_downloaded=0` and updates `last_checked` (and `fetch_start`/`fetch_end`) via `DataStorage.touch_checked()` without touching the data file.
-  - In `full`, an empty fetch fails with `ErrorCode.PROVIDER_EMPTY` and leaves the existing file untouched.
+  - In `full`, an empty fetch fails with `ErrorCode.PROVIDER_EMPTY` and leaves the existing file untouched — **except** for `economic_calendar`, where an empty window (such as a weekend) is treated as success, updates `last_checked`/`fetch_start`/`fetch_end` via `touch_checked()`, and leaves stored rows unchanged.
 - **Non-time-series data** (frames without a `DatetimeIndex`, such as period-indexed fundamentals): `rolling_overlap` behaves as an unwindowed `full` replace with the shrink guard, and the settled-bar cutoff is not applied.
 - **Row counts:** `DownloadResult.rows_downloaded` is the number of fetched rows remaining after the cutoff (and `full` window clipping); `rows_total` is the total stored row count after the write.
 
