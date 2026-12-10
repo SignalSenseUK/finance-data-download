@@ -32,7 +32,7 @@ client = DataClient(config, clock=my_utc_clock)
 
 - **Isolated registry:** Each `DataClient` creates its own `ProviderRegistry` and calls `discover_providers()`. It never uses the module-level `registry` singleton.
 - **Lazy providers:** Providers are **not** instantiated at construction time (avoiding unnecessary `requests.Session` creation). Provider names and supported `DataType`s are validated on the class via `ProviderRegistry.get_provider_class()`. An instance is created lazily under a client-level lock only on the first network sync or quote request for that provider.
-- **Thread & process safety:** Per-dataset in-process locks, keyed by `(subdir, symbol, data_type)` like the storage path, deduplicate concurrent syncs for the same stale dataset across threads, while `DataStorage`'s cross-process `FileLock` serializes writes against background CLI runs.
+- **Thread & process safety:** Per-dataset in-process locks, keyed by the resolved storage path (`{subdir}/{sanitized_symbol}_{data_type}`, compared ignoring case, so `AAPL.US`, `AAPL_US` and `aapl.us` share a lock), deduplicate concurrent syncs for the same stale dataset across threads, while `DataStorage`'s cross-process `FileLock` serializes writes against background CLI runs.
 - **Provider creation failures:** If a provider's constructor raises (for example an invalid `extra["realtime_batch_size"]` for EODHD), `get_series` returns a frame with `ErrorCode.INTERNAL_ERROR` (and any cached data) and `get_quotes` reports `INTERNAL_ERROR` for every symbol; neither raises.
 
 ---
@@ -46,8 +46,8 @@ When you call `get_series(provider, symbol, data_type, ...)`:
 3. **No match:** Uses `subdir=""` and `DownloadJob` defaults.
 4. **Multiple matches:** Raises `ValueError` (ambiguous config) unless you pass an explicit `subdir=...`.
 5. **Explicit `subdir=`:** Always sets the subdir. Only a matching job whose `output_subdir` equals it lends its refresh settings; with no such job, `DownloadJob` defaults apply; with several, `ValueError`.
-6. **Provider ownership:** If the stored metadata at the resolved path names a different provider, that data is never returned or overwritten: `refresh="never"` returns `NOT_CACHED`, and a sync is refused with `ErrorCode.INTERNAL_ERROR`. Pass a different `subdir=` to keep the providers apart.
-7. **Programming errors:** Unknown provider name, unsupported `DataType`, `DataType.REALTIME_QUOTE` in `get_series`, an invalid `refresh` value, or an invalid `overlap_days`/`refresh_mode` override raise `ValueError`. Date arguments of the wrong type raise `TypeError`.
+6. **Dataset ownership:** If the stored metadata at the resolved path names a different provider or a different symbol (symbol sanitization maps `AAPL.US` and `AAPL_US` to the same file; symbols are compared ignoring case because case-insensitive filesystems map `aapl` and `AAPL` to one file), that data is never returned or overwritten: `refresh="never"` returns `NOT_CACHED`, and a sync is refused with `ErrorCode.INTERNAL_ERROR`. Pass a different `subdir=` to keep the datasets apart.
+7. **Programming errors:** Unknown provider name, unsupported `DataType`, `DataType.REALTIME_QUOTE` in `get_series`, an invalid `refresh` value, or an invalid `overlap_days`/`refresh_mode` override raise `ValueError`. Date arguments of the wrong type raise `TypeError`; `pd.NaT` raises `ValueError`.
 
 ---
 

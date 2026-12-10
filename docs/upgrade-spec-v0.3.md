@@ -54,11 +54,11 @@ class DataClient:
   - No matching job: use subdir `""` and `DownloadJob` defaults.
   - More than one matching job: raise `ValueError` (the config is ambiguous).
   - An explicit `subdir=` argument sets the subdir. Only a matching job whose `output_subdir` equals it lends its settings; if none does, `DownloadJob` defaults apply, and if several do, raise `ValueError`.
-  - A stored dataset whose metadata names a different provider is never returned or overwritten for this provider (two providers resolving to the same path would otherwise mix rows).
+  - A stored dataset whose metadata names a different provider or symbol is never returned or overwritten for this request (two providers, or two symbols that sanitize to the same file name such as `AAPL.US` and `AAPL_US`, would otherwise mix rows).
 - **Programming errors:** an unknown provider, or a provider class that does not support the data type, raises `ValueError`. These are programming errors, not data errors.
 - **Thread safety:** the client is safe to use from several threads.
   - v0.2.0's storage lock serializes writes per dataset across processes, so the client is also safe to use while the overnight CLI run is in progress.
-  - The client SHOULD also hold an in-process lock per dataset key `(subdir, symbol, data_type)` (matching the storage path, which does not include the provider) around the staleness check and sync. Two threads asking for the same stale dataset then make one fetch, not two.
+  - The client SHOULD also hold an in-process lock per resolved storage path (`{subdir}/{sanitized_symbol}_{data_type}`, which does not include the provider) around the staleness check and sync. Two threads asking for the same stale dataset then make one fetch, not two.
 
 ### 1.2 `SeriesFrame`
 

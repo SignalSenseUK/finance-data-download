@@ -207,7 +207,7 @@ class DataClient:
         )
         self._provider_lock = threading.Lock()
         self._dataset_locks_guard = threading.Lock()
-        self._dataset_locks: dict[Path, threading.Lock] = {}
+        self._dataset_locks: dict[str, threading.Lock] = {}
 
     @classmethod
     def from_config(
@@ -236,7 +236,8 @@ class DataClient:
     def _get_dataset_lock(self, subdir: str, symbol: str, data_type: DataType) -> threading.Lock:
         # Keyed by the resolved storage path ({subdir}/{sanitized_symbol}_{data_type}),
         # not by provider, so any two calls targeting the same files share one lock.
-        key = self._storage.get_data_path(symbol, data_type.value, subdir).resolve()
+        # Case-folded because case-insensitive filesystems map "aapl" and "AAPL" to one file.
+        key = str(self._storage.get_data_path(symbol, data_type.value, subdir).resolve()).casefold()
         with self._dataset_locks_guard:
             lock = self._dataset_locks.get(key)
             if lock is None:
@@ -346,13 +347,19 @@ class DataClient:
     def _read_dataset(
         self, provider: str, symbol: str, data_type: DataType, subdir: str
     ) -> tuple[pd.DataFrame, DownloadMetadata | None, str | None]:
-        """Read the stored dataset; data written by another provider is never returned.
+        """Read the stored dataset, never returning data stored for another provider or symbol.
 
-        Returns (df, meta, conflict) where conflict names the other provider, if any.
+        Symbol sanitization maps e.g. "AAPL.US" and "AAPL_US" to the same file, so the
+        metadata's provider and symbol must both match the request. Symbols are compared
+        ignoring case, since case-insensitive filesystems map "aapl" and "AAPL" to one file.
+
+        Returns (df, meta, conflict) where conflict describes the stored owner, if it differs.
         """
         df, meta = self._storage.read_consistent(symbol, data_type.value, subdir)
-        if meta is not None and meta.provider != provider:
-            return pd.DataFrame(), None, meta.provider
+        if meta is not None and (
+            meta.provider != provider or meta.symbol.casefold() != symbol.casefold()
+        ):
+            return pd.DataFrame(), None, f"provider '{meta.provider}', symbol '{meta.symbol}'"
         return df, meta, None
 
     def _error_frame(
@@ -425,7 +432,7 @@ class DataClient:
         if refresh == "never":
             df, meta, conflict = self._read_dataset(provider, symbol, data_type, effective_subdir)
             if meta is None or df.empty:
-                detail = f" (stored data belongs to provider '{conflict}')" if conflict else ""
+                detail = f" (stored data belongs to {conflict})" if conflict else ""
                 return self._error_frame(
                     provider,
                     symbol,
@@ -440,14 +447,14 @@ class DataClient:
         with self._get_dataset_lock(effective_subdir, symbol, data_type):
             df, meta, conflict = self._read_dataset(provider, symbol, data_type, effective_subdir)
             if conflict is not None:
-                # Syncing would merge this provider's rows into another provider's file.
+                # Syncing would merge this request's rows into another dataset's file.
                 return self._error_frame(
                     provider,
                     symbol,
                     data_type,
                     ErrorCode.INTERNAL_ERROR,
-                    f"Stored dataset {location} belongs to provider '{conflict}', not "
-                    f"'{provider}'; pass a different subdir= to keep them apart",
+                    f"Stored dataset {location} belongs to {conflict}, not provider "
+                    f"'{provider}', symbol '{symbol}'; pass a different subdir= to keep them apart",
                 )
             now = now_utc(self._clock)
 

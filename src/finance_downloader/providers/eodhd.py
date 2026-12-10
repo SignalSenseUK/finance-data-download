@@ -41,7 +41,7 @@ def _parse_quote_float(value: object) -> float:
         return float("nan")
     try:
         parsed = float(value)  # type: ignore[arg-type]
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return float("nan")
     return parsed if math.isfinite(parsed) else float("nan")
 

@@ -833,6 +833,56 @@ class TestEdgeCases:
         assert meta is not None and meta.provider == "yahoo"
         assert list(stored["close"]) == [500.0]
 
+    def test_dataset_stored_for_a_colliding_symbol_is_never_returned_or_overwritten(
+        self, tmp_path
+    ):
+        t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
+        downloads: list = []
+        client = _make_client_with_provider(
+            tmp_path, _simple_provider("sym_p", downloads), clock=lambda: t0
+        )
+        storage = DataStorage(tmp_path / "data", clock=lambda: t0)
+        # "AAPL.US" and "AAPL_US" sanitize to the same AAPL_US_eod_prices file.
+        storage.write(_eod_df(["2024-01-09"], [500.0]), "AAPL.US", "eod_prices", "sym_p")
+
+        owner = client.get_series("sym_p", "AAPL.US", DataType.EOD_PRICES, refresh="never")
+        assert owner.error_code is None
+        assert list(owner.df["close"]) == [500.0]
+
+        offline = client.get_series("sym_p", "AAPL_US", DataType.EOD_PRICES, refresh="never")
+        assert offline.df.empty
+        assert offline.error_code == ErrorCode.NOT_CACHED
+        assert "symbol 'AAPL.US'" in (offline.error or "")
+
+        for refresh in ("if_stale", "always"):
+            frame = client.get_series("sym_p", "AAPL_US", DataType.EOD_PRICES, refresh=refresh)
+            assert frame.df.empty
+            assert frame.error_code == ErrorCode.INTERNAL_ERROR
+            assert "symbol 'AAPL.US'" in (frame.error or "")
+        assert downloads == []
+        stored, meta = storage.read_consistent("AAPL.US", "eod_prices")
+        assert meta is not None and meta.symbol == "AAPL.US"
+        assert list(stored["close"]) == [500.0]
+
+    def test_symbol_ownership_check_ignores_case(self, tmp_path):
+        t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
+        storage = DataStorage(tmp_path / "data", clock=lambda: t0)
+        storage.write(_eod_df(["2024-01-09"], [500.0]), "aapl", "eod_prices", "yahoo")
+        # Simulate a case-insensitive filesystem where "aapl" resolves to the file
+        # whose metadata was written for "AAPL".
+        meta_path = storage.get_meta_path("aapl", "eod_prices")
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        raw_meta["symbol"] = "AAPL"
+        meta_path.write_text(json.dumps(raw_meta), encoding="utf-8")
+
+        client = DataClient(AppConfig(output_dir=str(tmp_path / "data")), clock=lambda: t0)
+        frame = client.get_series("yahoo", "aapl", DataType.EOD_PRICES, refresh="never")
+        assert frame.error_code is None
+        assert list(frame.df["close"]) == [500.0]
+        assert client._get_dataset_lock("etfs", "aapl", DataType.EOD_PRICES) is (
+            client._get_dataset_lock("etfs", "AAPL", DataType.EOD_PRICES)
+        )
+
     def test_datetime_and_timestamp_arguments_are_coerced_to_dates(self, tmp_path):
         t0 = datetime(2024, 1, 10, 12, 0, tzinfo=timezone.utc)
         storage = DataStorage(tmp_path / "data", clock=lambda: t0)
@@ -1018,7 +1068,18 @@ class TestEodhdQuoteEdgeCases:
         assert pd.isna(qf.df.loc["AAPL", "timestamp_utc"])
         assert qf.df.loc["AAPL", "close"] == 101.0
 
-    @pytest.mark.parametrize("bad_num", [True, False, "inf", "-inf", float("inf"), float("-inf")])
+    @pytest.mark.parametrize(
+        "bad_num",
+        [
+            True,
+            False,
+            "inf",
+            "-inf",
+            float("inf"),
+            float("-inf"),
+            pytest.param(10**400, id="huge_int"),
+        ],
+    )
     def test_bool_and_non_finite_quote_floats_become_nan(self, tmp_path, monkeypatch, bad_num):
         client = _eodhd_quote_client(tmp_path, monkeypatch)
         prov = client._get_or_create_provider("eodhd")
