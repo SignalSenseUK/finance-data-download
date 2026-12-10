@@ -55,14 +55,14 @@ Setting `"api_key_env": ""` (empty string) explicitly disables the key:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `api_key_env` | `str \| null` | `null` | Environment variable name holding the key (`null` uses provider default; `""` disables key) |
-| `rate_limit_per_minute` | `int \| null` | `null` | Overrides the provider's default token-bucket rate limit |
+| `rate_limit_per_minute` | `int \| null` | `null` | Overrides the provider's default token-bucket rate limit. Honoured by `eodhd`, `fred`, `finnhub`, `alpha_vantage`, `cftc` and `treasury`; ignored by `sec_edgar` (fixed 500/min), `yahoo` and `databento` (no limiter) |
 | `extra` | `dict[str, Any]` | `{}` | Provider-specific options |
 
 ### Job Specification (`DownloadJob`)
 
 | Field | Type | Default | Constraints / Description |
 |---|---|---|---|
-| `name` | `str` | *(required)* | Unique job label used in logs and CLI output |
+| `name` | `str` | *(required)* | Job label used in logs and CLI output. Uniqueness is not enforced; give each job a distinct name so failures can be told apart |
 | `provider` | `str` | *(required)* | Registered provider name (e.g. `"eodhd"`, `"fred"`, `"cftc"`, `"treasury"`) |
 | `data_type` | `DataType` | *(required)* | One of `eod_prices`, `intraday`, `dividends`, `splits`, `fundamentals`, `economic`, `filings`, `positioning`, `yield_curve`, `economic_calendar`. `realtime_quote` is **rejected** at validation time |
 | `symbols` | `list[str]` | *(required)* | Symbols to fetch serially within this job |

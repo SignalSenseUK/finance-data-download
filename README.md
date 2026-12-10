@@ -47,6 +47,8 @@ A modular, configuration-driven Python tool for downloading financial and macroe
 
 - **Price column rename (`adj_close` → `adjusted_close`):** Price files written by `eodhd`, `yahoo`, and `alpha_vantage` now emit `adjusted_close` instead of `adj_close`. `DataStorage.read()` and merges normalize legacy `adj_close` columns on the fly so library readers are unaffected; external scripts opening Parquet/CSV files directly will see `adjusted_close` after the first v0.2 write.
 
+See [CHANGELOG.md](CHANGELOG.md) for the full list of changes in 0.2.0.
+
 ---
 
 ## Installation
@@ -80,7 +82,7 @@ cp .env.example .env
 # Yahoo, FRED (keyless CSV), CFTC, US Treasury, and SEC EDGAR work without API keys.
 ```
 
-`finance-download run` auto-loads `.env` from the config directory or working directory; `finance-download fetch` reads keys automatically from each provider's default environment variable.
+`finance-download run` loads `.env` from the config file's directory, falling back to the working directory. `finance-download fetch` loads `.env` from the working directory. In both cases variables already set in the environment take precedence, and each provider reads its key from its default environment variable (for example `EODHD_API_KEY`).
 
 ### 2. Run jobs from a config file
 

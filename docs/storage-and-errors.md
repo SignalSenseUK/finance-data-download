@@ -55,7 +55,7 @@ storage = DataStorage("./data", StorageFormat.PARQUET)
 | `read(symbol, data_type, subdir="") -> pd.DataFrame` | Reads data file; renames legacy `adj_close` → `adjusted_close`; returns empty DataFrame if missing or unreadable |
 | `read_meta(symbol, data_type, subdir="") -> DownloadMetadata \| None` | Reads and validates `.meta.json` sidecar (migrating v1 naive local timestamps to UTC) |
 | `read_consistent(symbol, data_type, subdir="") -> tuple[pd.DataFrame, DownloadMetadata \| None]` | Reads metadata then raw data bytes, verifying SHA-256 against `meta.file_hash`; retries up to 3 times 50 ms apart on mismatch, logging a warning if mismatch persists |
-| `upsert(df, symbol, data_type, provider, subdir="", *, exclude_date=None, meta_updates=None) -> Path` | Keeps existing rows, overwrites matching index rows (`keep="last"`), adds new rows, sorts ascending. No-op if empty |
+| `upsert(df, symbol, data_type, provider, subdir="", *, exclude_date=None, meta_updates=None) -> Path` | For a `DatetimeIndex`: keeps existing rows, overwrites matching index rows (`keep="last"`), adds new rows, sorts ascending. For any other index (e.g. EODHD fundamentals keyed by `period`): concatenates and drops only rows that are identical in every column, without sorting, so a changed row with an existing index label is kept alongside the old one. No-op if empty |
 | `replace_range(df, symbol, data_type, provider, subdir="", *, start=None, end=None, exclude_date=None, meta_updates=None) -> Path` | Clips `df` to inclusive `[start, end]` (open-ended when `None`), removes existing rows in `[start, end]`, keeps rows outside the window, preserves duplicate timestamps inside the window (for multi-event series like calendars), and sorts ascending. With `start=None, end=None`, replaces the whole file |
 | `touch_checked(symbol, data_type, provider, subdir="", *, fetch_start=None, fetch_end=None) -> None` | Atomically updates `last_checked`, `fetch_start`, and `fetch_end` in `.meta.json` without touching the data file. Creates nothing if the dataset does not exist |
 | `count_rows_in_window(symbol, data_type, subdir="", *, start=None, end=None) -> int` | Counts stored rows inside `[start, end]`, raising `ProviderError(INTERNAL_ERROR)` if the existing file is unreadable |
@@ -120,7 +120,7 @@ Example `.meta.json`:
   "fetch_end": null,
   "exclude_date": "2026-12-10",
   "index_tz": null,
-  "package_version": "0.1.0"
+  "package_version": "0.2.0"
 }
 ```
 

@@ -5,6 +5,7 @@
 **Revised:** 2026-12-08 (supersedes the original single-document draft)
 **Primary consumer:** `market-briefing` (v1.2.0) and general quantitative research workflows
 **Companion document:** [Part B — DataClient, Economic Calendar, Real-Time Quotes, Ops](upgrade-spec-v0.2-part-b.md)
+**Status:** Part A was released on its own as `0.2.0` (2026-12-10; see `CHANGELOG.md`). Part B targets `0.3.0`.
 
 **Goal:** Evolve `finance-downloader` from a serial CLI download script into a revision-safe, atomic, multi-provider historical data warehouse with a typed Python access layer (`DataClient`).
 
@@ -29,7 +30,7 @@ Words in capitals (MUST, MUST NOT, SHOULD) are normative.
 - Standardized `adjusted_close` column across all price providers.
 - New providers: CFTC Commitments of Traders (`cftc`) and US Treasury par yield curve (`treasury`).
 
-**In scope for v0.2.0 (Part B):** `DataClient`, `snapshot_to`, economic calendar (Finnhub/EODHD), EODHD batched real-time quotes, `configs/macro_briefing.json`, `launchd` schedule, release.
+**In scope for Part B (now targeting v0.3.0):** `DataClient`, `snapshot_to`, economic calendar (Finnhub/EODHD), EODHD batched real-time quotes, `configs/macro_briefing.json`, `launchd` schedule, release.
 
 **Out of scope:** ephemeral news scraping (`investingLive`, RSS), LLM extraction, and browser-spoofed TradingView scanners. These stay in `market-briefing`.
 

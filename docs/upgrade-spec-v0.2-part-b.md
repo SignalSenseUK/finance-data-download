@@ -1,6 +1,6 @@
-# Upgrade Specification: `finance-downloader` v0.2.0 — Part B (DataClient, Calendar, Quotes, Ops)
+# Upgrade Specification: `finance-downloader` v0.3.0 — Part B (DataClient, Calendar, Quotes, Ops)
 
-**Target version:** `0.2.0`
+**Target version:** `0.3.0` (Part A was released on its own as `0.2.0` on 2026-12-10, so Part B ships as the next minor version)
 **Revised:** 2026-12-08
 **Depends on:** [Part A](upgrade-spec-v0.2.md). PR 1 (core and storage) MUST be merged before Part B work starts. Part B uses Part A's `DataStorage.read_consistent`, `replace_range`, `touch_checked`, `ProviderError`, `ErrorCode`, the runner's injectable clock, and the metadata fields `last_checked`, `fetch_start` and `fetch_end`.
 
@@ -124,7 +124,7 @@ def load_snapshot(self, target_dir: str | Path, key: str) -> SeriesFrame: ...
   "slice_start": "...", "slice_end": "...",
   "from_cache": true, "error_code": null,
   "created_at": "<UTC>",
-  "package_version": "0.2.0"
+  "package_version": "0.3.0"
 }
 ```
 
@@ -206,7 +206,7 @@ def get_quotes(self, symbols: list[str]) -> tuple[pd.DataFrame, dict[str, ErrorC
     raise NotImplementedError
 ```
 
-Only providers that list `REALTIME_QUOTE` in `supported_data_types` implement it. In v0.2.0 that is EODHD only.
+Only providers that list `REALTIME_QUOTE` in `supported_data_types` implement it. In v0.3.0 that is EODHD only.
 
 ### 3.2 EODHD implementation
 
@@ -264,10 +264,10 @@ The PR MUST NOT be merged with placeholder symbols. A test MUST load the manifes
 
 ## 5. Release and Distribution
 
-- Bump `version` in `pyproject.toml` and `__version__` in `__init__.py` to `0.2.0`, regenerate `uv.lock`, and add a `CHANGELOG.md` entry that calls out the `adjusted_close` change (Part A §1.1).
+- Bump `version` in `pyproject.toml` and `__version__` in `__init__.py` to `0.3.0`, regenerate `uv.lock`, and add a `0.3.0` entry to `CHANGELOG.md`. (The `adjusted_close` change from Part A §1.1 is already in the `0.2.0` entry.)
 - Export `DataClient`, `SeriesFrame`, `QuoteFrame`, `DataType`, `RefreshMode` and `ErrorCode` from `finance_downloader/__init__.py`.
-- Tag `v0.2.0` on `main`.
-- `market-briefing` consumes the tag as a git dependency, `finance-downloader @ git+ssh://git@github.com/SignalSenseUK/finance-data-download.git@v0.2.0`. Changing `market-briefing` is a separate PR in that repository and is not part of this repository's release.
+- Tag `v0.3.0` on `main`.
+- `market-briefing` consumes the tag as a git dependency, `finance-downloader @ git+ssh://git@github.com/SignalSenseUK/finance-data-download.git@v0.3.0`. Changing `market-briefing` is a separate PR in that repository and is not part of this repository's release.
 
 ---
 
@@ -288,6 +288,6 @@ Estimated effort for Part B: 3 engineering days, assuming the symbol lists and p
 ## 7. Open Questions (must be answered before the named PR starts)
 
 1. **PR 6:** the 27 EODHD index/FX/vol/yield/crypto symbols and the 18 FRED series IDs, from the `market-briefing` owner.
-2. **PR 5:** whether a paid Finnhub or EODHD calendar plan is approved. If neither is, PR 5 can ship behind fixtures only, or be deferred to v0.2.1.
+2. **PR 5:** whether a paid Finnhub or EODHD calendar plan is approved. If neither is, PR 5 can ship behind fixtures only, or be deferred to v0.3.1.
 3. **PR 4:** whether the EODHD plan in use includes real-time quotes, and its batch-size and quota rules.
 4. **PR 6:** confirmation that the scheduling host is a Mac set to an EET/EEST zone, and that a git-tag dependency is acceptable for `market-briefing`.

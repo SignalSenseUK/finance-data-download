@@ -11,6 +11,8 @@ finance-download --help
 
 - `0` — All jobs/symbols succeeded (or informational command completed).
 - `1` — One or more symbols failed. Each failed symbol is printed with its classified `ErrorCode` and redacted error message.
+- `1` with a Python traceback — the run could not start: the config file is missing (`FileNotFoundError`) or invalid (`ValueError`), or `fetch --data-type` names an unknown data type (`ValueError`). No per-symbol `FAILED` lines are printed in this case.
+- `2` — Invalid command-line usage (unknown flag, missing required argument such as `run` without `--config`, or an invalid `--format` / `--refresh-mode` choice), reported by `argparse`.
 
 ---
 
@@ -68,7 +70,7 @@ finance-download fetch \
 | `--overlap-days` | — | `DownloadJob` default (`14`) | Calendar days to overlap behind `last_data_date` in `rolling_overlap` mode |
 | `--log-level` | — | `INFO` | Console log level |
 
-`fetch` reads API keys automatically from each provider's `default_api_key_env` (e.g. `EODHD_API_KEY`, `FRED_API_KEY`, `CFTC_APP_TOKEN`).
+`fetch` loads `.env` from the current working directory (variables already set in the environment win), then each provider reads its key from its `default_api_key_env` (e.g. `EODHD_API_KEY`, `FRED_API_KEY`, `CFTC_APP_TOKEN`).
 
 #### Examples
 

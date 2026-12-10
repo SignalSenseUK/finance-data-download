@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from finance_downloader.core.models import AppConfig
 
 
-def _load_env(config_path: str | Path | None = None) -> None:
+def load_env(config_path: str | Path | None = None) -> None:
     """Load .env file from config file directory or CWD."""
     env_paths = [Path.cwd() / ".env"]
     if config_path:
@@ -33,7 +33,7 @@ def load_config(config_path: str | Path) -> AppConfig:
         FileNotFoundError: If config file doesn't exist.
         ValueError: If config is invalid.
     """
-    _load_env(config_path)
+    load_env(config_path)
     path = Path(config_path)
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")

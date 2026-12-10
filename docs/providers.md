@@ -14,7 +14,7 @@
 | `cftc` | Optional (free) | `CFTC_APP_TOKEN` | 60/min | `full` | `positioning` | `utils/http.get` + `provider_retry` |
 | `treasury` | No | — | 30/min | `rolling_overlap` | `yield_curve` | `utils/http.get` + `provider_retry` |
 | `databento` | Yes ($125 free) | `DATABENTO_API_KEY` | None | `incremental` | `eod_prices`, `intraday` | `databento` client + retry |
-| `sec_edgar` | No | *(uses `SEC_EDGAR_USER_AGENT`)* | 500/min | `incremental` | `filings` | `requests.Session` + retry |
+| `sec_edgar` | No | *(uses `SEC_EDGAR_USER_AGENT`)* | 500/min (fixed) | `incremental` | `filings` | `requests.Session` + retry |
 
 ### Standardized Price Columns
 
@@ -104,7 +104,7 @@ Symbols follow `TICKER.EXCHANGE` format (e.g. `AAPL.US`, `VOD.LSE`, `BMW.XETRA`,
   - `Note` or `Information` mentioning `"premium endpoint"` → `ErrorCode.PROVIDER_AUTH` (not retried, e.g. `TIME_SERIES_DAILY_ADJUSTED` on a free key).
   - Any other `Note` or `Information` (including standard rate-limit messages with `alphavantage.co/premium/` upsell links) → `ErrorCode.RATE_LIMITED` (retryable).
   - `Error Message` mentioning `"apikey"` → `ErrorCode.PROVIDER_AUTH`; `"invalid api call"` → `ErrorCode.SYMBOL_UNKNOWN`; other errors → `ErrorCode.PROVIDER_HTTP`.
-  - Missing columns or invalid dates → `ErrorCode.PARSE_ERROR`.
+  - Invalid dates → `ErrorCode.PARSE_ERROR`. Economic indicators missing the `date` or `value` column → `ErrorCode.PARSE_ERROR`; daily price payloads missing a column are returned with only the columns present.
 
 ---
 
@@ -196,7 +196,7 @@ Fetches daily Treasury par yield curve CSV files from `home.treasury.gov` one ca
   - Unrecognized headers are dropped with a warning.
   - Missing tenors in older years (e.g. `m1_5` and `m4` in 2019) align cleanly as `NaN` when concatenating across years.
   - Rows arrive newest-first from Treasury and are sorted ascending; blank `Date` rows raise `ErrorCode.PARSE_ERROR`.
-- `get_last_available_date()` checks `today.year` (in `America/New_York`) and automatically falls back to `today.year - 1` in early January.
+- `get_last_available_date()` checks `today.year` (in `America/New_York`) and falls back to `today.year - 1` whenever the current-year request fails or returns no rows (in practice, early January). The runner does not call this method.
 
 ---
 
@@ -222,6 +222,6 @@ Wraps `databento.Historical.timeseries.get_range()`. Supports `job.extra`:
 - **API Key:** Not required; set `SEC_EDGAR_USER_AGENT` (e.g. `"YourName your@email.com"`) per SEC fair-access policy
 - **Data Types:** `filings`
 - **Default Refresh Mode:** `incremental`
-- **Default Rate Limit:** 500 calls/minute (under SEC's 10 req/s limit)
+- **Rate Limit:** fixed at 500 calls/minute (under SEC's 10 req/s limit); `rate_limit_per_minute` is ignored
 
 Maps stock tickers to CIK numbers via `company_tickers.json` and extracts US-GAAP 10-K/10-Q concepts from the XBRL `companyfacts` API. Override the extracted US-GAAP concept list via `job.extra["concepts"]`.

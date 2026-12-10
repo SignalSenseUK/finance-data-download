@@ -7,7 +7,7 @@ import sys
 from datetime import date
 
 from finance_downloader import __version__
-from finance_downloader.config import load_config
+from finance_downloader.config import load_config, load_env
 from finance_downloader.core.models import (
     AppConfig,
     ProviderConfig,
@@ -63,6 +63,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_fetch(args: argparse.Namespace) -> int:
     """Ad-hoc fetch for a single provider/data-type."""
     setup_logging(args.log_level)
+    load_env()
 
     config = AppConfig(
         output_dir=args.output_dir,

@@ -138,3 +138,29 @@ def test_cli_fetch_loads_provider_api_key_from_default_env(monkeypatch, tmp_path
     )
     assert cmd_fetch(args) == 0
     assert seen["api_key"] == "eodhd_fetch_default_key"
+
+def test_cli_fetch_loads_dotenv_from_working_directory(monkeypatch, tmp_path):
+    """A key that exists only in ./.env must reach providers built by fetch."""
+    (tmp_path / ".env").write_text("EODHD_API_KEY=eodhd_dotenv_only_key\n", encoding="utf-8")
+    monkeypatch.setenv("EODHD_API_KEY", "placeholder")
+    monkeypatch.delenv("EODHD_API_KEY")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("finance_downloader.cli.registry", ProviderRegistry())
+    seen: dict = {}
+
+    class FakeRunner:
+        def __init__(self, config, reg):
+            seen["api_key"] = reg.get_provider("eodhd").api_key
+
+        def run_adhoc(self, **kwargs):
+            return JobResult(
+                job_name="adhoc", provider="eodhd", data_type="eod_prices", total_symbols=0
+            )
+
+    monkeypatch.setattr("finance_downloader.cli.DownloadRunner", FakeRunner)
+    args = build_parser().parse_args(
+        ["fetch", "--provider", "eodhd", "--symbols", "SPY.US", "--data-type", "eod_prices",
+         "--output-dir", str(tmp_path)]
+    )
+    assert cmd_fetch(args) == 0
+    assert seen["api_key"] == "eodhd_dotenv_only_key"
