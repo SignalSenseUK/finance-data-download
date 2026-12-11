@@ -20,7 +20,8 @@
       "symbols": [
         "GSPC.INDX",
         "NDX.INDX",
-        "FTSE.INDX",
+        "DJI.INDX",
+        "STOXX50E.INDX",
         "GDAXI.INDX",
         "N225.INDX",
         "DXY.INDX",
@@ -29,11 +30,10 @@
         "GBPUSD.FOREX",
         "USDJPY.FOREX",
         "AUDUSD.FOREX",
-        "US2Y.GBOND",
-        "US10Y.GBOND",
-        "DE10Y.GBOND",
-        "UK10Y.GBOND",
-        "JP10Y.GBOND"
+        "IRX.INDX",
+        "FVX.INDX",
+        "TNX.INDX",
+        "TYX.INDX"
       ],
       "refresh_mode": "rolling_overlap",
       "overlap_days": 14,
@@ -97,7 +97,10 @@
         "BAMLH0A0HYM2",
         "BAMLC0A0CM",
         "RRPONTSYD",
-        "WALCL"
+        "WALCL",
+        "IRLTLT01DEM156N",
+        "IRLTLT01GBM156N",
+        "IRLTLT01JPM156N"
       ],
       "output_subdir": "macro/fred"
     },
