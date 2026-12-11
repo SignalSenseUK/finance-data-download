@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily finance-downloader macro data refresh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Sets cwd so load_config discovers .env at the repository root (unless configs/.env exists).
+WorkingDirectory=/ABSOLUTE/PATH/TO/finance-data-download
+ExecStart=/ABSOLUTE/PATH/TO/finance-data-download/.venv/bin/finance-download run --config /ABSOLUTE/PATH/TO/finance-data-download/configs/macro_daily.json
+StandardOutput=append:/ABSOLUTE/PATH/TO/finance-data-download/logs/systemd.out.log
+StandardError=append:/ABSOLUTE/PATH/TO/finance-data-download/logs/systemd.err.log

@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-11
+
+This release implements the [v0.3.0 upgrade specification](docs/upgrade-spec-v0.3.md): a typed Python `DataClient` facade with immutable snapshots, real-time quotes, economic calendar support, and overnight manifest/scheduling templates. There are no breaking changes.
+
+### Added
+
+- **Typed Python `DataClient` facade (`client.py`):**
+  - `DataClient(config, *, clock=None)` and `DataClient.from_config(path)` using an isolated `ProviderRegistry` with lazy, lock-guarded provider instantiation (`ProviderRegistry.get_provider_class()` validates provider names and data types without opening HTTP sessions).
+  - `get_series()` returning immutable `SeriesFrame` copies with normalized indexes (`date` tz-naive local dates for daily/weekly series; `datetime_utc` tz-aware UTC for calendars), staleness evaluation (`refresh="if_stale" | "never" | "always"`, `stale_before` + `recheck_interval` holiday handling, `max_age`), offline `ErrorCode.NOT_CACHED`, dataset ownership protection across provider/symbol collisions, and per-storage-path in-process locks.
+  - `snapshot_to()` and `load_snapshot()` for atomic, immutable Parquet + `.meta.json` snapshots published via `fsync` + `os.link()` with SHA-256 tamper verification.
+- **Real-time quotes (`DataType.REALTIME_QUOTE`):**
+  - `BaseProvider.get_quotes()` hook, `QUOTE_COLUMNS` / `empty_quotes_frame()`, and `DataClient.get_quotes()` returning uncached `QuoteFrame` results.
+  - EODHD `/real-time/{first}?s={rest}` batched implementation (`extra["realtime_batch_size"]`, default `15`), code deduplication, single-object and list response handling, `"NA"`/non-finite/overflow/timestamp guards, per-symbol `SYMBOL_UNKNOWN`, and per-batch error isolation.
+- **Economic calendar (`DataType.ECONOMIC_CALENDAR`) & `lookahead_days`:**
+  - `DownloadJob.lookahead_days` (`> 0`) for relative forward windows (`[today - lookback_days, today + lookahead_days]` in `settle_tz`), propagated to providers and recorded as `fetch_end`.
+  - Runner treats empty `FULL` economic calendar fetches as success (`touch_checked`) instead of `PROVIDER_EMPTY`.
+  - Finnhub (`/calendar/economic`) and EODHD (paged `/economic-events`) calendar implementations with `RefreshMode.FULL` default, shared UTC `datetime_utc` schema, and deterministic SHA-1 `event_id` deduplication (backed by fixtures; live paid-plan `[verify]` items remain noted in the spec).
+  - `DataClient.get_calendar()` with window + `max_age` freshness and slice-only `countries` filtering.
+- **Public package exports (`__init__.py`):** `DataClient`, `SeriesFrame`, `QuoteFrame`, `DataType`, `RefreshMode`, and `ErrorCode`.
+- **Example overnight manifest & scheduling:**
+  - [`configs/macro_daily.json`](configs/macro_daily.json) covering EODHD indices/FX/volatility/yields, 24/7 crypto (`settle_tz: "UTC"`, `settle_after: "24:00"`), dividend-adjusted ETFs, FRED macro/rates/credit/liquidity series, CFTC COT positioning, and US Treasury yield curves.
+  - [`ops/`](ops/README.md) scheduler templates for macOS `launchd` ([`finance-download.plist`](ops/finance-download.plist)), Linux `systemd --user` ([`finance-download.service`](ops/finance-download.service) / [`finance-download.timer`](ops/finance-download.timer)), and POSIX `cron` ([`finance-download.cron`](ops/finance-download.cron)) with timezone and DST guidance.
+- Documentation: [Python `DataClient` guide](docs/client.md), [ops scheduling guide](ops/README.md), and updated configuration/provider references.
+
 ## [0.2.0] - 2026-12-10
 
 This release implements Part A of the [v0.2 upgrade specification](docs/upgrade-spec-v0.2.md): refresh modes, atomic storage, classified errors, provider hardening, and two new free providers. `DataClient`, the economic calendar, real-time quotes and scheduling are planned for 0.3.0 ([v0.3 specification](docs/upgrade-spec-v0.3.md)).

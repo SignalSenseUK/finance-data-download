@@ -1,0 +1,10 @@
+# Example crontab entry for daily finance-downloader refresh (copy into `crontab -e`).
+#
+# Runs at 18:30 America/New_York, Monday-Friday (after 17:00 ET settle and Friday 15:30 ET CFTC).
+# NOTE: CRON_TZ is honoured by Vixie cron / cronie (most Linux distros) but NOT macOS cron.
+# If your cron implementation ignores CRON_TZ, remove CRON_TZ and convert 18:30 ET to host local
+# time using the timezone table in ops/README.md.
+#
+# Replace /ABSOLUTE/PATH/TO/finance-data-download with your checkout path and ensure logs/ exists.
+CRON_TZ=America/New_York
+30 18 * * 1-5 cd /ABSOLUTE/PATH/TO/finance-data-download && /ABSOLUTE/PATH/TO/finance-data-download/.venv/bin/finance-download run --config /ABSOLUTE/PATH/TO/finance-data-download/configs/macro_daily.json >> /ABSOLUTE/PATH/TO/finance-data-download/logs/cron.log 2>&1

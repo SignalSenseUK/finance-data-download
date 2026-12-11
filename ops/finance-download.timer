@@ -1,0 +1,12 @@
+[Unit]
+Description=Run finance-downloader once per US trading day after market settle
+
+[Timer]
+# 18:30 America/New_York, Monday-Friday (after 17:00 ET settle and Friday 15:30 ET CFTC release).
+# systemd handles US DST automatically when an IANA timezone is specified.
+OnCalendar=Mon..Fri 18:30:00 America/New_York
+Persistent=true
+Unit=finance-download.service
+
+[Install]
+WantedBy=timers.target
